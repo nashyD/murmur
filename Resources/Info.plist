@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Murmur</string>
+	<key>CFBundleExecutable</key>
+	<string>Murmur</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.nashdavis.murmur</string>
+	<key>CFBundleName</key>
+	<string>Murmur</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.6</string>
+	<key>CFBundleVersion</key>
+	<string>7</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Murmur listens to this Mac's audio only while you are recording meeting notes, so the other side of a call is in the transcript. It is transcribed on this Mac and never saved.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License. Speech recognition by whisper.cpp.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Murmur records your voice while you hold the dictation key, transcribes it on this Mac, and types the result. Audio never leaves this Mac.</string>
+</dict>
+</plist>
