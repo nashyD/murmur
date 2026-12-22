@@ -1,0 +1,12 @@
+{
+  "fill" : { "solid" : "srgb:0.09412,0.09412,0.22353,1.00000" },
+  "groups" : [
+    { "layers" : [ { "glass" : false, "image-name" : "cursor.png", "name" : "cursor" } ],
+      "shadow" : { "kind" : "none", "opacity" : 0.5 }, "translucency" : { "enabled" : false, "value" : 0.5 } },
+    { "layers" : [ { "glass" : false, "image-name" : "flock.png", "name" : "flock" } ],
+      "shadow" : { "kind" : "none", "opacity" : 0.5 }, "translucency" : { "enabled" : false, "value" : 0.5 } },
+    { "layers" : [ { "glass" : false, "image-name" : "sky.png", "name" : "sky" } ],
+      "shadow" : { "kind" : "none", "opacity" : 0.5 }, "translucency" : { "enabled" : false, "value" : 0.5 } }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

@@ -2,6 +2,7 @@ models/
 vendor/
 Murmur.app/
 build/
+build.noindex/
 .build/
 *.log
 .DS_Store

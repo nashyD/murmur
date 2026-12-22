@@ -38,7 +38,7 @@ enum HotkeyChoice: String, Codable {
 
     var displayName: String {
         switch self {
-        case .fn: return "Fn (globe)"
+        case .fn: return "the Globe key"
         case .rightOption: return "Right Option"
         case .rightCommand: return "Right Command"
         case .mouse: return "Mouse button"
@@ -66,7 +66,7 @@ enum HotkeyMode: String, Codable {
     }
 }
 
-struct Config: Codable {
+struct Config: Codable, Equatable {
     var modelPath: String
     var hotkey: HotkeyChoice
     /// Which mouse button, when `hotkey` is `mouse`, counted from zero the way
@@ -178,8 +178,8 @@ struct Config: Codable {
     /// audio never does.
     var llmFormatting: Bool
     /// Anthropic API key, for people who would sooner keep it here than in the
-    /// Keychain. "Set API Key…" in the menu is the better home: it stores the
-    /// key in the login Keychain and empties this field.
+    /// Keychain. The settings window is the better home: it stores the key in
+    /// the login Keychain and empties this field.
     var llmApiKey: String
     /// Let the cleanup pass use the Anthropic CLI's sign-in (`ant auth login`)
     /// when no key is set. Off by default, so that nothing is ever sent

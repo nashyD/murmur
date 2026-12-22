@@ -1,5 +1,5 @@
 import AppKit
-import Foundation
+import QuartzCore
 
 enum OverlayState {
     case hidden
@@ -11,14 +11,14 @@ enum OverlayState {
     case done(String)
 }
 
-/// A small floating pill near the bottom of the screen.
+/// The window `Pill` is drawn in, near the bottom of the screen.
 ///
 /// It is a non-activating panel so it never takes keyboard focus, so the app you
 /// were typing in stays focused, which is what makes the paste land in the right
 /// place.
 final class OverlayWindow {
     private let panel: NSPanel
-    private let contentView: OverlayView
+    private let view: PillView
 
     /// Bumped on every state change. A delayed auto-hide only fires if nothing
     /// has happened since it was scheduled. Otherwise a "Nothing heard" message
@@ -27,28 +27,31 @@ final class OverlayWindow {
     private var generation = 0
 
     /// Set false to suppress the pill entirely without changing any call sites.
-    var isEnabled = true
+    var isEnabled = true {
+        didSet { if !isEnabled { vanish() } }
+    }
 
     init() {
-        let size = NSSize(width: 210, height: 52)
-        contentView = OverlayView(frame: NSRect(origin: .zero, size: size))
-
+        view = PillView(frame: NSRect(origin: .zero, size: Pill.canvas))
         panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: size),
+            contentRect: NSRect(origin: .zero, size: Pill.canvas),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false)
 
-        panel.contentView = contentView
+        panel.contentView = view
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        // The pill draws its own. The system's would follow the outline a frame
+        // behind while the width is moving.
+        panel.hasShadow = false
         panel.level = .statusBar
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.animationBehavior = .none
+        view.onGone = { [weak self] in self?.panel.orderOut(nil) }
     }
 
     func set(state: OverlayState) {
@@ -57,22 +60,17 @@ final class OverlayWindow {
 
         switch state {
         case .hidden:
-            contentView.stopAnimating()
-            panel.orderOut(nil)
+            view.leave()
         case .recording:
-            contentView.configure(mode: .recording)
-            show()
+            show(.recording)
         case .transcribing:
-            contentView.configure(mode: .transcribing)
-            show()
+            show(.transcribing)
         case .message(let text):
-            contentView.configure(mode: .message(text))
-            show()
+            show(.message(text))
             hide(after: 2.2, ifStillAt: token)
         case .done(let text):
-            contentView.configure(mode: .done(text))
-            show()
-            hide(after: 0.9, ifStillAt: token)
+            show(.done(text))
+            hide(after: 1.1, ifStillAt: token)
         }
     }
 
@@ -83,14 +81,20 @@ final class OverlayWindow {
         }
     }
 
-    func update(level: Float) {
-        contentView.update(level: level)
+    func update(level: Float) { view.pill.hear(level) }
+
+    private func show(_ mode: Pill.Mode) {
+        guard isEnabled else { return }
+        // Only as it appears. Following the mouse to another screen halfway
+        // through a sentence would read as a second pill.
+        if !panel.isVisible { reposition() }
+        view.show(mode)
+        panel.orderFrontRegardless()
     }
 
-    private func show() {
-        guard isEnabled else { return }
-        reposition()
-        panel.orderFrontRegardless()
+    private func vanish() {
+        view.stop()
+        panel.orderOut(nil)
     }
 
     /// Sits just above the Dock on whichever screen has the mouse.
@@ -99,146 +103,144 @@ final class OverlayWindow {
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
             ?? NSScreen.main
         guard let frame = screen?.visibleFrame else { return }
-
-        let size = panel.frame.size
-        let origin = NSPoint(
-            x: frame.midX - size.width / 2,
-            y: frame.minY + 96)
-        panel.setFrameOrigin(origin)
+        panel.setFrameOrigin(NSPoint(x: frame.midX - Pill.canvas.width / 2, y: frame.minY + 72))
     }
 }
 
-private final class OverlayView: NSView {
-    enum Mode {
-        case recording
-        case transcribing
-        case message(String)
-        case done(String)
-    }
+/// Moves a `Pill` through time while it is on screen, and only then.
+final class PillView: NSView {
+    let pill = Pill()
+    var onGone: (() -> Void)?
 
-    private var mode: Mode = .recording
-    private var levels: [CGFloat] = Array(repeating: 0.08, count: 5)
-    private var phase: CGFloat = 0
+    private var link: AnyObject?
     private var timer: Timer?
+    private var lastStep: CFTimeInterval = 0
+    private var isDemo = false
 
-    override var isFlipped: Bool { false }
+    func show(_ mode: Pill.Mode) {
+        pill.isStill = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        pill.show(mode)
+        start()
+    }
 
-    func configure(mode: Mode) {
-        self.mode = mode
-        switch mode {
-        case .transcribing:
-            startAnimating()
-        case .recording, .message, .done:
-            stopAnimating()
+    /// Runs on its own, hearing a made-up voice. For the settings window.
+    func demo() {
+        isDemo = true
+        show(.recording)
+    }
+
+    func leave() {
+        pill.leave()
+        if !isRunning { onGone?() }
+    }
+
+    private var isRunning: Bool { link != nil || timer != nil }
+
+    private func start() {
+        guard !isRunning else { return }
+        lastStep = CACurrentMediaTime()
+        if #available(macOS 14.0, *) {
+            let link = displayLink(target: self, selector: #selector(tick))
+            // Smooth to the eye, and half the work on a 120 Hz screen.
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.tick()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
         }
-        needsDisplay = true
     }
 
-    func update(level: Float) {
-        guard case .recording = mode else { return }
-        // Shift the history left and push the newest reading on the right so the
-        // meter reads as a moving waveform rather than five twitching bars.
-        levels.removeFirst()
-        levels.append(max(0.08, min(1.0, CGFloat(level))))
-        needsDisplay = true
-    }
-
-    private func startAnimating() {
-        stopAnimating()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.phase += 0.12
-            self.needsDisplay = true
-        }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
-    }
-
-    func stopAnimating() {
+    func stop() {
+        if #available(macOS 14.0, *) { (link as? CADisplayLink)?.invalidate() }
+        link = nil
         timer?.invalidate()
         timer = nil
     }
 
+    @objc private func tick() {
+        let now = CACurrentMediaTime()
+        if isDemo { pill.hear(Pill.imaginedVoice(at: CGFloat(now.truncatingRemainder(dividingBy: 3600)))) }
+        pill.step(CGFloat(now - lastStep))
+        lastStep = now
+        needsDisplay = true
+        if pill.isGone {
+            stop()
+            onGone?()
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        pill.draw(in: context)
+    }
 
-        let pill = bounds.insetBy(dx: 6, dy: 6)
-        let radius = pill.height / 2
+    deinit { stop() }
+}
 
-        // Background
-        let path = NSBezierPath(roundedRect: pill, xRadius: radius, yRadius: radius)
-        NSColor(calibratedWhite: 0.08, alpha: 0.92).setFill()
-        path.fill()
-        NSColor(calibratedWhite: 1.0, alpha: 0.12).setStroke()
-        path.lineWidth = 1
-        path.stroke()
+// MARK: - Pictures
 
-        switch mode {
-        case .recording:
-            drawDot(in: ctx, at: NSPoint(x: pill.minX + 22, y: pill.midY),
-                    color: NSColor.systemRed)
-            drawMeter(in: pill)
-        case .transcribing:
-            drawSpinner(in: ctx, center: NSPoint(x: pill.minX + 22, y: pill.midY))
-            draw(text: "Transcribing", in: pill)
-        case .message(let text):
-            drawDot(in: ctx, at: NSPoint(x: pill.minX + 22, y: pill.midY),
-                    color: NSColor.systemOrange)
-            draw(text: text, in: pill)
-        case .done(let text):
-            drawDot(in: ctx, at: NSPoint(x: pill.minX + 22, y: pill.midY),
-                    color: NSColor.systemGreen)
-            draw(text: text, in: pill)
+extension Pill {
+    /// Something like someone talking: words, and a breath every few seconds.
+    static func imaginedVoice(at t: CGFloat) -> Float {
+        let word = pow(abs(sin(t * 5.3)), 0.7) * (0.75 + 0.25 * sin(t * 1.9 + 1))
+        let breath: CGFloat = t.truncatingRemainder(dividingBy: 4.1) > 3.5 ? 0 : 1
+        return Float(0.16 + 0.5 * word * breath)
+    }
+
+    /// Draws a run of moments to PNG files on a clear background, for the README
+    /// and for checking the look without a microphone.
+    static func renderPNGs(to folder: URL) -> Bool {
+        let frame: CGFloat = 1.0 / 60.0
+        let pill = Pill()
+        var clock: CGFloat = 0
+        func run(_ seconds: CGFloat, speaking: Bool = false) {
+            for _ in 0..<Int(seconds / frame) {
+                pill.hear(speaking ? imaginedVoice(at: clock) : 0)
+                pill.step(frame)
+                clock += frame
+            }
         }
-    }
-
-    private func drawDot(in ctx: CGContext, at point: NSPoint, color: NSColor) {
-        let rect = NSRect(x: point.x - 5, y: point.y - 5, width: 10, height: 10)
-        color.setFill()
-        NSBezierPath(ovalIn: rect).fill()
-    }
-
-    private func drawSpinner(in ctx: CGContext, center: NSPoint) {
-        let radius: CGFloat = 7
-        for i in 0..<8 {
-            let angle = phase + CGFloat(i) * (.pi / 4)
-            let alpha = 0.15 + 0.85 * (CGFloat(i) / 8.0)
-            let dot = NSRect(
-                x: center.x + cos(angle) * radius - 1.6,
-                y: center.y + sin(angle) * radius - 1.6,
-                width: 3.2, height: 3.2)
-            NSColor(calibratedWhite: 1.0, alpha: alpha).setFill()
-            NSBezierPath(ovalIn: dot).fill()
+        var ok = true
+        func shot(_ name: String) {
+            let scale: CGFloat = 4
+            guard let bitmap = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(canvas.width * scale),
+                pixelsHigh: Int(canvas.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
+                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0)
+            else { ok = false; return }
+            bitmap.size = canvas
+            guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { ok = false; return }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            pill.draw(in: context.cgContext)
+            NSGraphicsContext.restoreGraphicsState()
+            let file = folder.appendingPathComponent(name + ".png")
+            guard let png = bitmap.representation(using: .png, properties: [:]),
+                  (try? png.write(to: file)) != nil else { ok = false; return }
+            print("wrote \(name).png")
         }
+
+        pill.show(.recording)
+        run(0.4)
+        shot("pill-1-listening")
+        run(3.6, speaking: true)
+        shot("pill-2-speaking")
+        pill.show(.transcribing)
+        run(0.55)
+        shot("pill-3-transcribing")
+        run(0.9)
+        shot("pill-4-still-transcribing")
+        pill.show(.done("23 words"))
+        run(0.7)
+        shot("pill-5-done")
+        pill.show(.message("Nothing heard"))
+        run(0.7)
+        shot("pill-6-nothing-heard")
+        return ok
     }
-
-    private func drawMeter(in pill: NSRect) {
-        let barWidth: CGFloat = 4
-        let spacing: CGFloat = 5
-        let startX = pill.minX + 44
-        let maxHeight = pill.height - 20
-
-        for (index, value) in levels.enumerated() {
-            let height = max(4, maxHeight * value)
-            let rect = NSRect(
-                x: startX + CGFloat(index) * (barWidth + spacing),
-                y: pill.midY - height / 2,
-                width: barWidth,
-                height: height)
-            NSColor(calibratedWhite: 1.0, alpha: 0.9).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
-        }
-    }
-
-    private func draw(text: String, in pill: NSRect) {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor(calibratedWhite: 1.0, alpha: 0.92),
-        ]
-        let attributed = NSAttributedString(string: text, attributes: attributes)
-        let size = attributed.size()
-        let origin = NSPoint(x: pill.minX + 40, y: pill.midY - size.height / 2)
-        attributed.draw(at: origin)
-    }
-
-    deinit { stopAnimating() }
 }

@@ -25,8 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var downloader: ModelDownloader?
     private var lastMenuPercent = -1
 
+    private lazy var settings = SettingsWindowController(config: config)
+
     private let meeting = MeetingRecorder()
-    private var notesFile: URL?
+    private var notesFile: NotesFile?
     private var latestNotesFile: URL?
 
     // MARK: - Dictation state
@@ -41,8 +43,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private final class Session {
         let id: Int
         let startedAt = Date()
-        /// Raw transcripts, in order. Streaming produces several per dictation.
-        var pieces: [String] = []
+        /// Raw transcripts, in the order they were spoken. Streaming produces
+        /// several per dictation, and one that has to be decoded a second time
+        /// can finish after the one that follows it.
+        var pieces: [String] { texts.sorted { $0.key < $1.key }.map(\.value) }
+        var texts: [Int: String] = [:]
+        var piecesSent = 0
         var pendingDecodes = 0
         /// Set once the final piece of audio has been handed over, so the
         /// session knows there is nothing more coming.
@@ -59,6 +65,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         /// Hybrid mode: a tap latched recording on, so the key coming up is not
         /// the end of the dictation.
         var latched = false
+        /// A decode begun at a pause, in case the pause is the end.
+        var headStart: HeadStart?
+        /// When the key came up, for knowing how long the user then waited.
+        var releasedAt: Date?
+        var usedHeadStart = false
 
         init(id: Int) { self.id = id }
     }
@@ -76,6 +87,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         WhisperEngine.captureLibraryLogging()
         Log.info("murmur starting up")
+        notePowerState()
+        NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in self?.notePowerState() }
 
         formatter = TextFormatter(config: config)
         llm = LLMFormatter(config: config)
@@ -87,6 +102,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildStatusItem()
         wireRecorder()
         wireSetup()
+        wireSettings()
+        buildMainMenu()
         CredentialStore.shared.refresh(config: config) { [weak self] in self?.refreshMenu() }
 
         if setupIsNeeded {
@@ -114,13 +131,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopPollingForAccessibility()
         hotkey?.stop()
         if recorder.isRecording { recorder.stop() }
-        if meeting.isRecording {
+        if meeting.isBusy {
             // No time left to decode the tail. Save what was transcribed.
             var notes = meeting.abandon()
             notes.summaryNote =
-                "Murmur quit before this meeting was stopped, so the last moments are missing."
-            writeNotes(notes, live: false)
+                "Murmur quit before this meeting was finished, so the last moments are missing."
+            notesFile?.write(notes.markdown())
         }
+        notesFile?.flush()
         engine?.shutdown()
     }
 
@@ -168,9 +186,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Speech finalized at a pause. Decoding it now is what keeps a two
         // minute dictation from becoming a ten second wait at the end of it.
-        recorder.onSegment = { [weak self] samples in
+        recorder.onSegment = { [weak self] samples, pause in
             guard let self, let session = self.capturing else { return }
-            self.decode(samples, for: session, isTail: false)
+            self.decode(samples, for: session, isTail: false, pause: pause)
+        }
+
+        // A pause may be the end of the dictation. Start on it now, and if it
+        // was the end most of the wait is already over. Left out while a
+        // meeting is being taken down, which has its own use for the decoder.
+        recorder.onPause = { [weak self] pause, samples in
+            guard let self, let session = self.capturing, session.pendingDecodes == 0,
+                  !self.meeting.isBusy else { return }
+            session.headStart?.abandon()
+            let context = session.pieces.joined(separator: " ")
+            session.headStart = HeadStart(
+                pause: pause, samples: samples, continuing: context.isEmpty ? nil : context,
+                engine: self.engine)
+        }
+        recorder.onPauseEnded = { [weak self] pause in
+            guard let session = self?.capturing, session.headStart?.pause == pause else { return }
+            session.headStart?.abandon()
+            session.headStart = nil
         }
 
         recorder.onDurationLimit = { [weak self] in
@@ -336,14 +372,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         downloader.start()
     }
 
+    /// The line at the top of the menu, which is also the instructions.
     private var readyLine: String {
-        if config.isWaitingForMouseButton {
-            return "Press the mouse side button you want to dictate with"
-        }
+        let key = config.hotkeyDisplayName
+        if config.isWaitingForMouseButton { return "Press the mouse button you want to use" }
         switch config.hotkeyMode {
-        case .hold: return "Ready — hold \(config.hotkeyDisplayName)"
-        case .toggle: return "Ready — tap \(config.hotkeyDisplayName)"
-        case .hybrid: return "Ready — hold or tap \(config.hotkeyDisplayName)"
+        case .hold: return "Ready. Hold \(key) and talk"
+        case .toggle: return "Ready. Press \(key) and talk"
+        case .hybrid: return "Ready. Hold or press \(key) and talk"
         }
     }
 
@@ -469,11 +505,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard capturing != nil || !openSessions.isEmpty else { return }
 
         Log.info("cancelled by Escape")
-        for session in openSessions { session.cancelled = true }
+        for session in openSessions {
+            session.cancelled = true
+            session.headStart?.abandon()
+        }
         openSessions.removeAll()
         capturing = nil
         if recorder.isRecording { recorder.stop() }
-        engine.cancelCurrent()
+        engine.cancelDictation()
 
         overlay.set(state: .message("Cancelled"))
         setIcon(.idle)
@@ -522,7 +561,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let session = capturing else { return }
         capturing = nil
 
-        let (tail, duration) = recorder.stop()
+        let (tail, duration, pause) = recorder.stop()
+        session.releasedAt = Date()
         if config.soundFeedback { NSSound(named: "Pop")?.play() }
         session.audioSeconds = duration
 
@@ -547,7 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.set(state: .transcribing)
         }
         setIcon(.working)
-        decode(tail, for: session, isTail: true)
+        decode(tail, for: session, isTail: true, pause: pause)
     }
 
     /// The recorder gave up mid-dictation. Nothing usable is left.
@@ -559,10 +599,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func drop(_ session: Session) {
+        session.headStart?.abandon()
+        session.headStart = nil
         openSessions.removeAll { $0 === session }
     }
 
-    private func decode(_ samples: [Float], for session: Session, isTail: Bool) {
+    /// - Parameter pause: the pause this audio says nothing more than, if any. A
+    ///   decode begun there is the decode of this.
+    private func decode(
+        _ samples: [Float], for session: Session, isTail: Bool, pause: Int? = nil
+    ) {
         if isTail { session.tailEnqueued = true }
 
         // A tail that is pure trailing silence after a streamed segment has
@@ -579,8 +625,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session.pendingDecodes += 1
         let context = session.pieces.joined(separator: " ")
 
-        engine.transcribe(samples: samples, continuing: context.isEmpty ? nil : context) {
-            [weak self] result in
+        let place = session.piecesSent
+        session.piecesSent += 1
+        let finished: (Result<Transcription, MurmurError>) -> Void = { [weak self] result in
             guard let self else { return }
             guard !session.cancelled else { return }
 
@@ -589,7 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch result {
             case .success(let transcription):
                 let text = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { session.pieces.append(text) }
+                if !text.isEmpty { session.texts[place] = text }
                 if !transcription.likelySilent { session.heardSpeech = true }
                 if !transcription.definitelySilent { session.heardAudio = true }
 
@@ -606,6 +653,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             if session.tailEnqueued, session.pendingDecodes == 0 {
                 self.complete(session)
+            }
+        }
+
+        let headStart = session.headStart
+        session.headStart = nil
+        guard let headStart, headStart.pause == pause else {
+            headStart?.abandon()
+            engine.transcribe(
+                samples: samples, continuing: context.isEmpty ? nil : context,
+                completion: finished)
+            return
+        }
+        headStart.claim { [weak self] result in
+            guard let self else { return }
+            if case .success = result {
+                session.usedHeadStart = true
+                finished(result)
+            } else if !session.cancelled {
+                self.engine.transcribe(
+                    samples: samples, continuing: context.isEmpty ? nil : context,
+                    completion: finished)
             }
         }
     }
@@ -707,8 +775,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             text, preserveClipboard: config.preserveClipboard, smartSpacing: config.smartSpacing)
         let elapsed = Date().timeIntervalSince(session.startedAt)
         Log.info(String(
-            format: "dictation done: %.1fs audio, %.2fs total, %d chars, %d segment(s)",
-            session.audioSeconds, elapsed, text.count, session.pieces.count))
+            format: "dictation done: %.1fs audio, %.2fs total, wait %.2fs%@, %d chars, "
+                + "%d segment(s)",
+            session.audioSeconds, elapsed,
+            session.releasedAt.map { Date().timeIntervalSince($0) } ?? 0,
+            session.usedHeadStart ? " (head start)" : "", text.count, session.pieces.count))
 
         if mayDrive(session) {
             switch outcome {
@@ -766,115 +837,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshMenu() {
         let menu = NSMenu()
 
-        let status = NSMenuItem(title: statusLine, action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
+        addNote(to: menu, statusLine)
 
-        // Surface the fix inline whenever the key listener is not running, so a
-        // blocked app is one click from being unblocked.
-        if modelReady, !engine.isLoaded {
-            let resting = NSMenuItem(
-                title: "Model resting, memory freed", action: nil, keyEquivalent: "")
-            resting.isEnabled = false
-            menu.addItem(resting)
-        }
-
-        if setupIsNeeded {
+        // One line that leads to the fix, and only while there is something to fix.
+        if setupIsNeeded || hotkey == nil {
             addItem(to: menu, "Finish Setup…", #selector(presentSetup))
         }
-        if hotkey == nil {
-            addItem(to: menu, "Open Accessibility Settings…", #selector(openAccessibilitySettings))
-            addItem(to: menu, "Restart Murmur", #selector(restartApp))
-        }
-
-        if config.hotkey == .fn && !HotkeyMonitor.globeKeyIsFree() {
-            addItem(to: menu, "Set “Press 🌐 to” → Do Nothing", #selector(openKeyboardSettings))
-        }
-
-        // A config the app could not read is the one thing that silently changes
-        // every other setting, so it gets said out loud rather than logged.
-        if let issue = Config.loadIssue {
-            menu.addItem(.separator())
-            let warning = NSMenuItem(
-                title: "Config not loaded: \(issue)", action: nil, keyEquivalent: "")
-            warning.isEnabled = false
-            menu.addItem(warning)
-            addItem(to: menu, "Fix Config…", #selector(openConfig))
-        }
-
-        if !history.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(historyMenuItem())
+        // A settings file the app could not read is the one thing that silently
+        // changes every other setting, so it gets said out loud.
+        if Config.loadIssue != nil {
+            addItem(to: menu, "Settings File Has a Mistake…", #selector(openSettings))
         }
 
         menu.addItem(.separator())
+        if !history.isEmpty { menu.addItem(historyMenuItem()) }
         if meeting.isRecording {
             addItem(to: menu, "Stop Meeting Notes", #selector(toggleMeetingNotes))
             let formatter = DateFormatter()
             formatter.timeStyle = .short
-            let since = NSMenuItem(
-                title: "Taking notes since \(formatter.string(from: meeting.notes.startedAt))",
-                action: nil, keyEquivalent: "")
-            since.isEnabled = false
-            menu.addItem(since)
+            addNote(to: menu, "Taking notes since \(formatter.string(from: meeting.notes.startedAt))")
+            if let problem = meeting.microphoneProblem { addNote(to: menu, problem) }
             if let problem = meeting.systemAudioProblem {
-                let item = NSMenuItem(
-                    title: "Microphone only: \(problem)", action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                menu.addItem(item)
+                addNote(to: menu, "Microphone only: \(problem)")
             }
+        } else if meeting.isFinishing {
+            addNote(to: menu, "Finishing meeting notes…")
         } else {
             addItem(to: menu, "Start Meeting Notes", #selector(toggleMeetingNotes))
         }
-        if latestNotesFile != nil {
-            addItem(to: menu, "Open Latest Notes", #selector(openLatestNotes))
-        }
-        addItem(to: menu, "Open Notes Folder", #selector(openNotesFolder))
+        addItem(to: menu, "Past Meeting Notes", #selector(openMeetingNotes))
 
         menu.addItem(.separator())
-
-        addItem(
-            to: menu,
-            config.isWaitingForMouseButton
-                ? "Key: mouse button (press one to choose)"
-                : "Key: \(config.hotkeyDisplayName)",
-            #selector(cycleHotkey))
-        if config.hotkey == .mouse, !config.isWaitingForMouseButton {
-            addItem(
-                to: menu, "Choose a Different Mouse Button…", #selector(chooseMouseButton))
-        }
-        addItem(
-            to: menu, "Mode: \(config.hotkeyMode.displayName)", #selector(cycleHotkeyMode))
-        addItem(
-            to: menu, "Spoken punctuation: \(config.spokenPunctuation.rawValue)",
-            #selector(cyclePunctuation))
-        addItem(
-            to: menu, "AI cleanup: \(aiCleanupStatus)", #selector(toggleAICleanup))
-        addItem(
-            to: menu,
-            CredentialStore.shared.hasKeychainKey ? "Change API Key…" : "Set API Key…",
-            #selector(setAPIKey))
-        // Offered only where the CLI exists and no key has been saved.
-        if CredentialStore.cliIsInstalled, !CredentialStore.shared.hasKeychainKey {
-            let item = addItem(
-                to: menu, "Use Anthropic CLI Sign-In", #selector(toggleCLISignIn))
-            item.state = config.llmUseCLISignIn ? .on : .off
-        }
-
-        menu.addItem(.separator())
-
-        addItem(to: menu, "Setup…", #selector(presentSetup))
-        addItem(to: menu, "Edit Config…", #selector(openConfig))
-        addItem(to: menu, "Reload Config", #selector(reloadConfig), key: "r")
-        addItem(to: menu, "Copy Diagnostics", #selector(copyDiagnostics))
-        if config.outputReview {
-            addItem(to: menu, "Copy Output Review", #selector(copyOutputReview))
-        }
-
-        menu.addItem(.separator())
+        addItem(to: menu, "Settings…", #selector(openSettings), key: ",")
+        menu.addItem(troubleshootingMenuItem())
         addItem(to: menu, "Quit Murmur", #selector(quit), key: "q")
 
         statusItem.menu = menu
+        refreshSettings()
+    }
+
+    /// A menu-bar app never shows this menu, but macOS still sends Command-V and
+    /// the rest through it. Without one, a key could not be pasted into settings.
+    private func buildMainMenu() {
+        let main = NSMenu()
+        func add(_ title: String, _ items: [(String, Selector, String)]) {
+            let menu = NSMenu(title: title)
+            for (name, action, key) in items {
+                menu.addItem(NSMenuItem(title: name, action: action, keyEquivalent: key))
+            }
+            let item = NSMenuItem()
+            item.submenu = menu
+            main.addItem(item)
+        }
+        add("Murmur", [("Quit Murmur", #selector(NSApplication.terminate(_:)), "q")])
+        add("Edit", [
+            ("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"),
+            ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+            ("Paste", #selector(NSText.paste(_:)), "v"),
+            ("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        add("Window", [("Close", #selector(NSWindow.performClose(_:)), "w")])
+        NSApp.mainMenu = main
     }
 
     @discardableResult
@@ -887,11 +910,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return item
     }
 
-    private func historyMenuItem() -> NSMenuItem {
-        let parent = NSMenuItem(title: "History", action: nil, keyEquivalent: "")
-        let submenu = NSMenu()
+    /// A line that says something and does nothing.
+    private func addNote(to menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        menu.addItem(item)
+    }
 
-        for (index, entry) in history.entries.prefix(15).enumerated() {
+    /// Takes the place of Settings… while Option is held, the way macOS tucks
+    /// away the parts of its own menus that hardly anyone needs.
+    private func troubleshootingMenuItem() -> NSMenuItem {
+        let parent = NSMenuItem(title: "Troubleshooting", action: nil, keyEquivalent: ",")
+        parent.keyEquivalentModifierMask = [.command, .option]
+        parent.isAlternate = true
+        let submenu = NSMenu()
+        addItem(to: submenu, "Check Permissions…", #selector(presentSetup))
+        addItem(to: submenu, "Copy Diagnostics", #selector(copyDiagnostics))
+        addItem(to: submenu, "Copy Mistake Report", #selector(copyOutputReview))
+        addItem(to: submenu, "Open Settings File", #selector(openConfig))
+        addItem(to: submenu, "Reload Settings File", #selector(reloadConfig))
+        addItem(to: submenu, "Restart Murmur", #selector(restartApp))
+        parent.submenu = submenu
+        return parent
+    }
+
+    private func historyMenuItem() -> NSMenuItem {
+        let parent = NSMenuItem(title: "Recent Dictations", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        addNote(to: submenu, "Click one to copy it")
+
+        for (index, entry) in history.entries.prefix(10).enumerated() {
             let preview = entry.text.count > 52
                 ? String(entry.text.prefix(52)) + "…"
                 : entry.text
@@ -907,7 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         submenu.addItem(.separator())
         let clear = NSMenuItem(
-            title: "Clear History", action: #selector(clearHistory), keyEquivalent: "")
+            title: "Clear", action: #selector(clearHistory), keyEquivalent: "")
         clear.target = self
         submenu.addItem(clear)
 
@@ -928,124 +976,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshMenu()
     }
 
-    /// What the menu says about the AI pass. "on (no API key)" is deliberately
-    /// a state and never an error: the app is fully usable without it, and the
-    /// label tells the user exactly which field in the config unlocks it.
+    // MARK: - Settings
+
+    /// Whether the AI pass is on, for the diagnostics. Having no key is a state
+    /// and never an error: the app is fully usable without one.
     private var aiCleanupStatus: String {
         guard config.llmFormatting else { return "off" }
+        return llm.credentialSource.map { "on, key from \($0.rawValue)" } ?? "waiting for a key"
+    }
+
+    /// The same for the settings window, in a sentence.
+    private var keySourceNote: String? {
         switch llm.credentialSource {
-        case nil: return config.llmUseCLISignIn ? "on (ant not signed in)" : "on (no API key)"
-        case .cli: return "on (ant sign-in)"
-        default: return "on"
+        case nil: return nil
+        case .keychain: return "API key saved in your Keychain."
+        case .config: return "Using the API key in the settings file."
+        case .environment: return "Using the API key from your shell."
+        case .cli: return "Using your Anthropic command line sign-in."
         }
     }
 
-    @objc private func toggleCLISignIn() {
-        config.llmUseCLISignIn.toggle()
-        config.save()
-        llm = LLMFormatter(config: config)
-        refreshMenu()
-        let turnedOn = config.llmUseCLISignIn
-        CredentialStore.shared.refresh(config: config) { [weak self] in
+    @objc private func openSettings() {
+        // The file may have been edited by hand since it was last read, and the
+        // first change made in the window writes all of it.
+        if !settings.isVisible { reloadConfig() }
+        settings.show()
+        refreshSettings()
+    }
+
+    private func wireSettings() {
+        let model = settings.model
+        model.onChange = { [weak self] changed in
             guard let self else { return }
-            self.refreshMenu()
-            if turnedOn, self.llm.credentialSource == nil {
-                self.overlay.set(state: .message("Run: ant auth login"))
-            }
+            changed.save()
+            self.apply(changed)
+        }
+        model.onOpenConfig = { [weak self] in self?.openConfig() }
+        model.onReload = { [weak self] in self?.reloadConfig() }
+        model.onKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
+        model.onSaveKey = { [weak self] key in self?.saveAPIKey(key) ?? false }
+        model.onRemoveKey = { [weak self] in
+            CredentialStore.shared.deleteKey()
+            self?.credentialsChanged()
         }
     }
 
-    /// The key is typed here by its owner and goes straight to the Keychain.
-    /// It never touches the config file, the log or the pasteboard.
-    @objc private func setAPIKey() {
-        NSApp.activate(ignoringOtherApps: true)
+    private func refreshSettings() {
+        guard settings.isVisible else { return }
+        let model = settings.model
+        model.sync(config)
+        model.problem = Config.loadIssue
+        model.keySource = keySourceNote
+        if model.keySource != nil { model.isAskingForKey = false }
+        model.hasSavedKey = CredentialStore.shared.hasKeychainKey
+        model.globeKeyIsTaken = !HotkeyMonitor.globeKeyIsFree()
+    }
 
-        let alert = NSAlert()
-        alert.messageText = "Anthropic API key"
-        alert.informativeText = "Used only for the AI cleanup pass, which sends the transcript "
-            + "text (never audio) to Claude. The key is kept in your login Keychain."
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        field.placeholderString = "sk-ant-…"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-        let hasKey = CredentialStore.shared.hasKeychainKey
-        if hasKey { alert.addButton(withTitle: "Remove Saved Key") }
-        alert.window.initialFirstResponder = field
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            guard CredentialStore.shared.saveKey(field.stringValue) else {
-                overlay.set(state: .message("Key not saved"))
-                return
-            }
-            // A key that was sitting in the config file in plain text has a
-            // better home now.
-            if !config.llmApiKey.isEmpty {
-                config.llmApiKey = ""
-                config.save()
-            }
-            overlay.set(state: .done("Key saved"))
-        case .alertThirdButtonReturn where hasKey:
-            CredentialStore.shared.deleteKey()
-            overlay.set(state: .done("Key removed"))
-        default:
-            return
+    /// The key is typed in the settings window by its owner and goes straight to
+    /// the Keychain. It never touches the config file, the log or the pasteboard.
+    private func saveAPIKey(_ key: String) -> Bool {
+        guard CredentialStore.shared.saveKey(key) else { return false }
+        // A key that was sitting in the config file in plain text has a better
+        // home now.
+        if !config.llmApiKey.isEmpty {
+            config.llmApiKey = ""
+            config.save()
         }
+        credentialsChanged()
+        return true
+    }
+
+    private func credentialsChanged() {
         llm = LLMFormatter(config: config)
         CredentialStore.shared.refresh(config: config) { [weak self] in self?.refreshMenu() }
-        refreshMenu()
-    }
-
-    @objc private func toggleAICleanup() {
-        config.llmFormatting.toggle()
-        config.save()
-        llm = LLMFormatter(config: config)
-        refreshMenu()
-    }
-
-    @objc private func cyclePunctuation() {
-        switch config.spokenPunctuation {
-        case .safe: config.spokenPunctuation = .full
-        case .full: config.spokenPunctuation = .off
-        case .off: config.spokenPunctuation = .safe
-        }
-        config.save()
-        formatter = TextFormatter(config: config)
-        refreshMenu()
-    }
-
-    @objc private func cycleHotkeyMode() {
-        switch config.hotkeyMode {
-        case .hold: config.hotkeyMode = .hybrid
-        case .hybrid: config.hotkeyMode = .toggle
-        case .toggle: config.hotkeyMode = .hold
-        }
-        config.save()
-        if modelReady, hotkey != nil { statusLine = readyLine }
-        refreshMenu()
-    }
-
-    @objc private func cycleHotkey() {
-        switch config.hotkey {
-        case .fn: config.hotkey = .rightOption
-        case .rightOption: config.hotkey = .rightCommand
-        case .rightCommand: config.hotkey = .mouse
-        case .mouse: config.hotkey = .fn
-        }
-        config.save()
-        startHotkey()
-        if modelReady, hotkey != nil { statusLine = readyLine }
-        refreshMenu()
-    }
-
-    /// Forgets the chosen mouse button, so the next side button pressed takes
-    /// its place.
-    @objc private func chooseMouseButton() {
-        config.hotkeyMouseButton = 0
-        config.save()
-        startHotkey()
-        if modelReady, hotkey != nil { statusLine = readyLine }
         refreshMenu()
     }
 
@@ -1053,6 +1056,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let url = Config.configURL
         if !FileManager.default.fileExists(atPath: url.path) { config.save() }
         NSWorkspace.shared.open(url)
+    }
+
+    /// Low Power Mode slows the chip the model runs on, so the log says when
+    /// it is on. Without this line a slow decode looks like a slow app.
+    private func notePowerState() {
+        Log.info("low power mode: \(ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off")")
     }
 
     @objc private func copyDiagnostics() {
@@ -1066,6 +1075,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? "released after \(config.modelIdleMinutes) min idle"
                 : "kept loaded"))
         report.append("beam: \(config.beamSize), streaming: \(config.streamingEnabled)")
+        report.append(
+            "low power mode: \(ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off")")
         report.append("mending: \(config.mendSentences), spacing: \(config.smartSpacing), "
             + "no full stop at \(config.shortStatementWords) words or fewer")
         report.append(reviewer.summary)
@@ -1100,43 +1111,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func reloadConfig() {
-        let previousHotkey = (config.hotkey, config.hotkeyMouseButton)
-        let previousModel = config.modelPath
-        let previousHistory = (config.historyLimit, config.persistHistory)
+        apply(Config.load())
+        Log.info("config reloaded\(Config.loadIssue.map { " with an error: \($0)" } ?? "")")
+    }
 
-        config = Config.load()
+    /// Puts a changed config into effect, redoing only what the change touches.
+    private func apply(_ changed: Config) {
+        let previous = config
+        config = changed
         formatter = TextFormatter(config: config)
         llm = LLMFormatter(config: config)
-        configureReview()
         overlay.isEnabled = config.showOverlay
-        CredentialStore.shared.refresh(config: config) { [weak self] in self?.refreshMenu() }
-
-        if (config.historyLimit, config.persistHistory) != previousHistory {
+        if config.vocabularyPrompt != previous.vocabularyPrompt
+            || config.outputReview != previous.outputReview
+            || config.outputReviewLog != previous.outputReviewLog
+            || config.outputReviewMinutes != previous.outputReviewMinutes {
+            configureReview()
+        }
+        if config.llmApiKey != previous.llmApiKey
+            || config.llmUseCLISignIn != previous.llmUseCLISignIn {
+            CredentialStore.shared.refresh(config: config) { [weak self] in self?.refreshMenu() }
+        }
+        if config.historyLimit != previous.historyLimit
+            || config.persistHistory != previous.persistHistory {
             history = History(limit: config.historyLimit, persists: config.persistHistory)
         }
-        if (config.hotkey, config.hotkeyMouseButton) != previousHotkey {
+        if config.hotkey != previous.hotkey
+            || config.hotkeyMouseButton != previous.hotkeyMouseButton {
             hotkey?.stop()
             startHotkey()
         }
-        if config.modelPath != previousModel, meeting.isRecording {
+        if config.modelPath != previous.modelPath, meeting.isBusy {
             // The meeting is being decoded by the engine that is about to be
             // thrown away. The new model can wait until it ends.
-            config.modelPath = previousModel
-            overlay.set(state: .message("Model change applies after the meeting"))
+            config.modelPath = previous.modelPath
+            overlay.set(state: .message("Change the model after the meeting"))
             engine.apply(config)
-        } else if config.modelPath != previousModel {
+        } else if config.modelPath != previous.modelPath {
             modelReady = false
             statusLine = "Loading model…"
             engine.shutdown()
             engine = makeEngine()
             loadModel()
         } else {
-            // Beam width, vocabulary prompt, language and the memory settings
-            // used to need a restart to take effect.
             engine.apply(config)
             if modelReady, hotkey != nil { statusLine = readyLine }
         }
-        Log.info("config reloaded\(Config.loadIssue.map { " with an error: \($0)" } ?? "")")
         refreshMenu()
     }
 
@@ -1155,26 +1175,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.set(state: .message(statusLine))
             return
         }
+        let names = SentenceMender.names(inVocabulary: config.vocabularyPrompt)
         do {
             try meeting.start(
                 engine: engine, formatter: formatter,
+                mender: config.mendSentences ? { SentenceMender.mend($0, names: names) } : nil,
                 captureSystemAudio: config.notesCaptureSystemAudio)
-        } catch let error as MeetingRecorder.StartError {
-            overlay.set(state: .message(error.message))
-            return
         } catch {
-            overlay.set(state: .message("Could not start meeting notes"))
+            overlay.set(state: .message(
+                (error as? MeetingRecorder.StartError)?.message ?? "Could not start meeting notes"))
             return
         }
 
-        let folder = config.notesDirectoryURL
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        notesFile = folder.appendingPathComponent(
-            MeetingNotes.fileName(for: meeting.notes.startedAt))
+        let name = MeetingNotes.fileName(for: meeting.notes.startedAt)
+        let file = NotesFile(
+            name: (name as NSString).deletingPathExtension,
+            folder: config.notesDirectoryURL, fallback: NotesFile.fallbackFolder)
+        file.onProblem = { [weak self] problem in
+            switch problem {
+            case .movedTo: self?.overlay.set(state: .message("Notes folder blocked, saving elsewhere"))
+            case .cannotSave: self?.overlay.set(state: .message("Notes cannot be saved"))
+            }
+        }
+        notesFile = file
         // Written from the first moment and after every piece, so a crash or a
         // dead battery costs the last few seconds and not the meeting.
-        writeNotes(meeting.notes, live: true)
-        meeting.onUpdate = { [weak self] notes in self?.writeNotes(notes, live: true) }
+        file.write(meeting.notes.markdown(live: true))
+        meeting.onUpdate = { [weak file] notes in file?.write(notes.markdown(live: true)) }
+        meeting.onProblemChange = { [weak self] in
+            guard let self else { return }
+            if let problem = self.meeting.microphoneProblem ?? self.meeting.systemAudioProblem {
+                self.overlay.set(state: .message(problem))
+            } else {
+                self.overlay.set(state: .done("Recording again"))
+            }
+            self.refreshMenu()
+        }
 
         overlay.set(state: .done(
             meeting.systemAudioProblem == nil ? "Taking notes" : "Notes: microphone only"))
@@ -1184,63 +1220,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func stopMeetingNotes() {
         overlay.set(state: .message("Finishing notes…"))
-        let file = notesFile
+        guard let file = notesFile else { return }
         meeting.stop { [weak self] finished in
             guard let self else { return }
             if self.capturing == nil { self.setIcon(.idle) }
-            self.notesFile = nil
 
-            guard !finished.isEmpty else {
+            guard !finished.isEmpty || finished.gapsNote != nil else {
                 // Started and stopped with nothing said. No file is better than
-                // an empty one.
-                if let file { try? FileManager.default.removeItem(at: file) }
+                // an empty one. One that says what went wrong is not empty.
+                file.discard()
                 self.overlay.set(state: .message("Nothing was said"))
                 self.refreshMenu()
                 return
             }
 
-            self.write(finished, to: file, live: false)
-            self.latestNotesFile = file
-            self.overlay.set(state: .done("Notes saved"))
-            self.refreshMenu()
-            if let file { NSWorkspace.shared.activateFileViewerSelecting([file]) }
-
-            guard self.config.notesSummary else { return }
-            NotesSummarizer(config: self.config).summarize(finished) { [weak self] result in
+            file.write(finished.markdown()) { [weak self] saved in
                 guard let self else { return }
-                var notes = finished
-                switch result {
-                case .success(let summary):
-                    notes.summary = summary.markdown
-                    notes.title = summary.title
-                    self.overlay.set(state: .done("Summary added"))
-                case .failure(let failure):
-                    notes.summaryNote = failure.note
-                }
-                self.write(notes, to: file, live: false)
+                self.refreshMenu()
+                // `onProblem` has already said why.
+                guard let saved else { return }
+                self.latestNotesFile = saved
+                self.overlay.set(state: finished.gapsNote == nil
+                    ? .done("Notes saved") : .message("Notes saved, with something missing"))
+                self.refreshMenu()
+                NSWorkspace.shared.activateFileViewerSelecting([saved])
             }
+            if self.config.notesSummary { self.addSummary(to: finished, in: file) }
         }
         refreshMenu()
     }
 
-    private func writeNotes(_ notes: MeetingNotes, live: Bool) {
-        write(notes, to: notesFile, live: live)
-    }
-
-    private func write(_ notes: MeetingNotes, to file: URL?, live: Bool) {
-        guard let file else { return }
-        do {
-            try Data(notes.markdown(live: live).utf8).write(to: file, options: .atomic)
-        } catch {
-            Log.error("could not write meeting notes: \(error.localizedDescription)")
+    private func addSummary(to finished: MeetingNotes, in file: NotesFile) {
+        NotesSummarizer(config: config).summarize(finished) { [weak self] result in
+            var notes = finished
+            var summary: String?
+            switch result {
+            case .success(let answer):
+                notes.summary = answer.markdown
+                notes.title = answer.title
+                summary = "# \(answer.title ?? "Meeting notes")\n\n\(answer.markdown)\n"
+            case .failure(let failure):
+                notes.summaryNote = failure.note
+            }
+            file.finish(with: notes.markdown(), summary: summary) { [weak self] _ in
+                if summary != nil { self?.overlay.set(state: .done("Summary added")) }
+            }
         }
     }
 
-    @objc private func openLatestNotes() {
-        if let file = latestNotesFile { NSWorkspace.shared.open(file) }
-    }
-
-    @objc private func openNotesFolder() {
+    /// The notes folder, with this session's newest notes picked out in it.
+    @objc private func openMeetingNotes() {
+        if let file = latestNotesFile, FileManager.default.fileExists(atPath: file.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+            return
+        }
         let folder = config.notesDirectoryURL
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(folder)

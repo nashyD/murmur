@@ -18,7 +18,7 @@ meeting. Without a key everything stays local and both features stay off.
 - An Apple silicon Mac on macOS 13 or later. Recording the other side of a call
   needs macOS 14.4 or later.
 - Xcode command line tools and `cmake` to build.
-- About 1.6 GB of disk for the speech model.
+- About 900 MB of disk for the speech model.
 
 ## Install
 
@@ -48,10 +48,11 @@ There is no notarized download yet. Building from source is the way in.
 
 A setup window walks through three things.
 
-1. **The speech model.** Murmur downloads `ggml-large-v3-turbo` (1.6 GB) from
-   the whisper.cpp repository on Hugging Face, checks its SHA-256 and stores it
-   in `~/Library/Application Support/Murmur/models/`. If you already have the
-   file, put it there and the step is done.
+1. **The speech model.** Murmur downloads `ggml-large-v3-turbo-q8_0` (874 MB)
+   from the whisper.cpp repository on Hugging Face, checks its SHA-256 and
+   stores it in `~/Library/Application Support/Murmur/models/`. If you already
+   have the file, put it there and the step is done. A full-size
+   `ggml-large-v3-turbo` from an earlier version is used where it is.
 2. **Microphone.** The standard macOS prompt.
 3. **Accessibility.** This is what lets Murmur see the key being held and paste
    the result. System Settings opens on the right pane.
@@ -61,27 +62,32 @@ warm-up decode, so the first dictation is as quick as the ones after it.
 
 ## Dictating
 
-Hold **Right Option**, speak, let go. A pill near the bottom of the screen shows
-a level meter while you talk and a spinner while Murmur works. The text is
-pasted into whatever had focus.
+Hold **Right Option**, speak, let go. A pill near the bottom of the screen
+moves with your voice while you talk and settles while Murmur works. The text
+is pasted into whatever had focus.
 
 A tap shorter than 0.35 seconds is ignored. **Escape** throws away a dictation
 before it pastes.
 
-A mouse side button works as the key too. Click **Key** in the menu until it
-reads "mouse button", then press the button you want. Murmur keeps that button
-for itself while it is the dictation key, so it stops sending Back or Forward
-to your browser.
+A mouse side button works as the key too. Open the key menu at the top of
+Settings, choose **A mouse button…** and press the one you want. Murmur keeps
+that button for itself while it is the dictation key, so it stops sending Back
+or Forward to your browser.
 
 | Mode | Gesture |
 |---|---|
 | `hold` | Record while the key is down. The default. |
 | `toggle` | Tap to start, tap again to stop. |
-| `hybrid` | Hold to talk. A quick tap latches recording on until the next tap. |
+| `hybrid` | Hold to talk. A quick tap latches recording on until the next tap. Set it in the settings file. |
 
 Long dictations are transcribed while you keep talking. Once ten seconds are
 waiting, Murmur cuts at the longest pause it can find and decodes that piece,
 so letting go of the key leaves only the last stretch to process.
+
+Murmur also starts on that last stretch early. When you go quiet for a fifth of
+a second it begins decoding what it has. If you let go, the work is already
+under way. If you carry on talking, that decode is dropped and nothing you see
+changes.
 
 Whisper writes a full stop wherever it hears about half a second of silence,
 and people stop to think in the middle of a sentence. Left alone, a dictation
@@ -120,8 +126,8 @@ very short sentences.
 
 The reading happens on a heartbeat, every ten minutes by default, and off the
 main thread, so it never delays a paste. Each beat writes one line of counts to
-the log. **Copy Output Review** in the menu puts the tally and the latest
-flawed sentences on the clipboard.
+the log. **Copy Mistake Report**, under Troubleshooting, puts the tally and the
+latest flawed sentences on the clipboard.
 
 Nothing dictated is written to disk for this unless you set `outputReviewLog`.
 With it on, each flawed sentence goes to `~/.murmur/review.jsonl`, one JSON
@@ -147,6 +153,12 @@ call ends. Murmur writes one Markdown file per meeting into
 - The first time you record, macOS asks to let Murmur record system audio. It
   is the "System Audio Recording Only" permission. Murmur does not ask for
   screen recording. If you decline, the notes contain your side only and say so.
+- If a microphone or the Mac's audio drops out, Murmur keeps trying to get it
+  back for as long as the meeting lasts, and the notes say what is missing.
+- You can dictate during a meeting. Your dictation goes to the front of the
+  line and the meeting catches up after it.
+- Edit the file while the summary is being written and Murmur leaves your copy
+  alone. The summary goes into a second file beside it.
 
 With an API key set, Murmur sends the finished transcript to Claude when you
 stop and puts a title, summary, decisions, action items and open questions
@@ -165,10 +177,9 @@ The optional cleanup pass runs after the rules. It sends the text to Claude
 would have typed. "Send it Tuesday, no wait, Thursday" comes out as "Send it
 Thursday."
 
-It is built so that it can only improve on the rules output.
+If anything goes wrong with the call, you get the rules text.
 
-- No key, no network, an HTTP error or a timeout all end the same way. The
-  rules text is pasted.
+- That covers a missing key, no network, an HTTP error and a timeout.
 - The reply is streamed. If the first token has not arrived after 3.5 seconds
   Murmur gives up on the call and pastes the rules text.
 - The model has to wrap its answer in `<cleaned>` tags. A reply that answers
@@ -181,25 +192,53 @@ prices and adds roughly half a second.
 
 ### Where the key lives
 
-Choose **Set API Key…** from the menu. The key goes into your login keychain.
-Murmur also reads `ANTHROPIC_API_KEY` when you start it from a shell, and it
+Turn on **Claude fixes grammar and sums up meetings** in Settings and paste it
+there. The key goes into your login keychain. Murmur also reads `ANTHROPIC_API_KEY` when you start it from a shell, and it
 still accepts `llmApiKey` in the config file for older setups.
 
-If you use Anthropic's `ant` command line tool and are signed in, you can tick
-**Use Anthropic CLI Sign-In** in the menu. That is off until you tick it.
+If you use Anthropic's `ant` command line tool and are signed in, set
+`llmUseCLISignIn` to true in the settings file to use that sign-in. It starts
+off.
 
 ## Memory
 
-The model takes about 1.9 GB while it is loaded. After 15 minutes without a
+The model takes about 1.2 GB while it is loaded. After 15 minutes without a
 dictation Murmur frees it and drops to roughly 240 MB. The next key press reads
 the model back in while you are still talking, which takes one and a half to
 two seconds. macOS can also ask for the memory sooner when the system is short.
 
-`modelIdleMinutes` changes the wait, and `0` keeps the model loaded for good.
+`modelIdleMinutes` changes the wait, and 0 means never.
 
-## Config
+There are three sizes of the same model. On 380 words read by synthetic voices
+with noise added, Compact made about as many mistakes as Full, so Murmur
+downloads Compact. `modelPath` in the settings file points it at another. Low
+Power Mode was off for these.
 
-`~/.murmur/config.json`. Choose **Reload Config** from the menu after editing.
+| Model | Words wrong of 380 | Peak memory | First text after a cold start |
+|---|---|---|---|
+| Full | 36 | 2.0 GB | 3.5 s |
+| Compact | 34 | 1.2 GB | 2.1 s |
+| Small | 39 | 0.9 GB | 2.1 s |
+
+## Settings
+
+Choose **Settings…** from the menu. It is one page, and changes apply as you
+make them.
+
+- **Hold Right Option and talk.** Both halves are menus. The first switches
+  between holding the key and pressing it once to start and once to stop. The
+  second picks the key.
+- **Spell these right.** Type a name or word and press Return. If a word
+  still comes out wrong, click it and say what Murmur writes in its place.
+- **Sounds** when listening starts and stops.
+- **Meeting notes** go in the folder you choose.
+- **Claude fixes grammar and sums up meetings.** Off until you add an API key.
+
+Murmur decides everything else for itself. If you disagree with a decision, all
+of it is in `~/.murmur/config.json`. Hold Option while the menu is open and
+**Settings…** turns into **Troubleshooting**, which opens that file and reloads
+it after you edit it.
+
 A file with a typo in it still loads. Murmur keeps every field it can read,
 uses defaults for the rest, leaves your file untouched and says in the menu
 what is wrong.
@@ -246,7 +285,7 @@ So Murmur decides from the audio whether anything gets pasted.
 - A clip whose loudness barely changes is treated as noise, however loud it is.
   Speech has gaps between syllables, and a fan or room tone holds one level.
 - If the audio held no speech, nothing is pasted whatever whisper returned. The
-  text still goes into History, so a wrong call costs one menu click.
+  text still goes into Recent Dictations, so a wrong call costs one menu click.
 - A transcript with no letters or digits left in it is discarded.
 
 Other failures it guards against:
@@ -261,22 +300,47 @@ Other failures it guards against:
 | The clipboard restored before a slow app read it | The restore waits, and only happens if the clipboard is still Murmur's. |
 | Pasting into a password field | Detected. The text stays on the clipboard and the pill says so. |
 | Headphones plugged in during a meeting | The microphone and the system audio tap are both rebuilt, and timestamps stay in step with the clock. |
+| One search path runs on after the answer is found | Each clip has a token limit set by its length. If an answer reaches it, the clip is decoded again without the limit. |
 
-**Copy Diagnostics** in the menu puts the recent log and the state of each of
-these on the clipboard. The full log is `~/.murmur/murmur.log`.
+**Copy Diagnostics**, under Troubleshooting, puts the recent log and the state of
+each of these on the clipboard. The full log is `~/.murmur/murmur.log`.
+
+## Where the time goes
+
+Most of the wait is the encoder. Whisper pads every clip to the same window
+before encoding it, so two seconds of speech cost as much there as ten. On the
+test machine that is about 0.75 s of a 1.0 s decode. A smaller window is
+faster, but at 768 positions short clips start needing retries and at 384 the
+text comes back garbled, so Murmur keeps 1,024 for clips up to 15 seconds.
+
+Every `decoded` line in the log ends with the encoder time, the decoder time,
+the retries, the token count and whether Low Power Mode was on. **Copy
+Diagnostics** shows the power state too. If Murmur feels slow, those fields
+say which part was slow.
+
+The search width matters less than it looks. Sixty test sentences in synthetic
+voices with noise added, 570 words in all, came back with 41 to 45 wrong words
+at a beam of 5, a beam of 3 and with no beam at all. Two runs of the same
+setting differ by as much. The narrowest search was about 0.05 s faster on a
+typical clip. Set `beamSize` to 1 in the config if you want that.
 
 ## Numbers
 
-Measured on an M5 MacBook Air with 24 GB, on versions 1.4 to 1.6. Treat them
-as one machine's results.
+Measured on an M5 MacBook Air with 24 GB, on versions 1.4 to 1.7, with Low
+Power Mode on and the full-size model. They are one machine's results. Version
+1.8 has not been measured over enough real dictations to replace them. The
+first two with Low Power Mode off waited 0.5 and 0.7 s.
 
 | What | Result |
 |---|---|
 | Wait from key-up to text, median over 24 logged dictations | 1.2 s |
 | Decoding a streamed piece of 8 to 12 seconds, model warm | 0.5 to 1.3 s, median 1.1 s |
 | A 60 second dictation, wait after key-up | 1.0 s |
+| Encoder time inside a decode of 15 seconds or less | about 0.75 s |
+| A 1.8 second clip that starts mid-word, slowest of nine runs | 3.4 s without the token limit, 2.4 s with it |
+| A 0.8 second burst of noise, slowest of six runs | 6.2 s without the token limit, 2.2 s with it |
 | Model reload after an idle release, with warm-up | 1.4 to 1.8 s |
-| Memory with the model loaded | about 1.9 GB |
+| Memory with the full-size model loaded | about 1.9 GB |
 | Memory after the idle release | about 240 MB |
 | Cleanup call on Haiku 5.5 | 0.4 to 0.7 s |
 | A 52 second two-voice test call, transcribed | 7 to 16 s |
@@ -291,21 +355,29 @@ in. Real speech will differ.
 ./Tests/run.sh
 ```
 
-The first suite needs only a compiler. It runs 169 checks over the formatting
+The first suite needs only a compiler. It runs 204 checks over the formatting
 rules, sentence mending, where a streamed dictation is cut, spacing, short
 statements, the output review, the cleanup and summary request shapes, config
-loading, and how meeting notes are ordered, de-duplicated and written.
+loading, the settings window, the pill, and how meeting notes are ordered,
+de-duplicated and written.
 
-The second suite needs the model and runs 30 checks against real audio. It
+The second suite needs the model and runs 41 checks against real audio. It
 covers speech against steady noise at four volumes, trimming, gain recovery on
-a quiet microphone, where a segment boundary lands, and whether a dictation
-decoded in streamed pieces says the same thing as one decoded whole.
+a quiet microphone, where a segment boundary lands, the token limit, and
+whether a dictation decoded in streamed pieces says the same thing as one
+decoded whole.
 
-The script also compiles seven standalone harnesses under `Tests/`, which keeps
+The script also compiles eight standalone harnesses under `Tests/`, which keeps
 them from drifting away from the code. `Tests/notes` feeds two audio files
 through the meeting pipeline as the two sides of a call. `Tests/punctuation`
 replays a recording through cutting, decoding and mending, and prints the text
-before and after.
+before and after. `Tests/speed` times the app's decode settings against a few
+alternatives on WAV files you give it, with encoder and decoder time shown
+apart:
+
+```bash
+"${TMPDIR:-/tmp}/murmur_speed_test" models/ggml-large-v3-turbo.bin settings clip.wav
+```
 
 What has had less testing so far is live capture of the Mac's own audio during
 a real call. The pipeline behind it is covered by the harness above.
@@ -332,8 +404,9 @@ Sources/
   AppDelegate.swift        menu bar, wiring, the dictation state machine
   HotkeyMonitor.swift      event tap on the held key, with a watchdog
   AudioRecorder.swift      microphone to 16 kHz mono, supervised
+  MonoConverter.swift      any microphone's channels and rate to 16 kHz mono
   AudioAnalysis.swift      voice activity, trimming, gain, segment cutting
-  WhisperEngine.swift      whisper.cpp context, warm-up, idle release
+  WhisperEngine.swift      whisper.cpp context, decode queue, idle release
   SentenceMender.swift     rejoins sentences whisper broke at a pause or a cut
   SmartSpacing.swift       the space between one dictation and the next
   ShortStatement.swift     no full stop on a few words or a search term
@@ -346,15 +419,18 @@ Sources/
   SystemAudioTap.swift     Core Audio process tap
   MeetingTranscriber.swift cuts each side into turns and decodes them
   MeetingNotes.swift       ordering, echo removal, Markdown
+  NotesFile.swift          the file on disk, written off the main thread
   NotesSummarizer.swift    the Claude summary
   ModelStore.swift         model download and checksum
   SetupWindow.swift        first-run window
+  SettingsWindow.swift     the settings page
   Config.swift             settings, lenient JSON
   History.swift            recent dictations
-  OverlayWindow.swift      the floating pill
+  Pill.swift               how the pill looks and moves
+  OverlayWindow.swift      the window that carries the pill
   Diagnostics.swift        rotating log
 scripts/                   fetch-whisper, make-signing-identity, install
-Tests/                     run.sh, the two suites, seven harnesses
+Tests/                     run.sh, the two suites, eight harnesses
 ```
 
 ## Contributing

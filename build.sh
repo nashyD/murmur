@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds Murmur.app next to this script.
+# Builds Murmur.app into build.noindex/. Spotlight skips folders with that
+# ending, so the only Murmur it offers is the one in /Applications.
 #
 #   ./build.sh            build and sign
 #   ./build.sh --no-sign  build only (for a compile check; the result will not
@@ -9,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WHISPER="$ROOT/vendor/whisper.cpp"
 BUILD="$WHISPER/build"
-APP="$ROOT/Murmur.app"
+APP="$ROOT/build.noindex/Murmur.app"
 SIGN=1
 [ "${1:-}" = "--no-sign" ] && SIGN=0
 
@@ -23,9 +24,12 @@ echo "==> Assembling bundle"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
-if [ -f "$ROOT/Resources/AppIcon.icns" ]; then
-  cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-fi
+# The icon, already compiled, so that building needs only the command line tools.
+# Its source is Resources/AppIcon.icon. After changing that, with Xcode installed:
+#   xcrun actool Resources/AppIcon.icon --compile Resources --app-icon AppIcon \
+#     --output-partial-info-plist /dev/null --platform macosx \
+#     --minimum-deployment-target 13.0
+cp "$ROOT/Resources/AppIcon.icns" "$ROOT/Resources/Assets.car" "$APP/Contents/Resources/"
 # The licences of what is linked in travel with the binary.
 cp "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-NOTICES.md" "$APP/Contents/Resources/" 2>/dev/null || true
 

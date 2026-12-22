@@ -361,6 +361,43 @@ enum AudioAnalysis {
         return cutIndex(silenceStart: best.start, silenceEnd: best.end)
     }
 
+    // MARK: - Pauses
+
+    /// Quiet this long after speech is worth starting a decode over. It is the
+    /// 0.2 s of quiet that trimming keeps, so the audio decoded early is the
+    /// audio that would have been decoded anyway. Any shorter and the gaps
+    /// between words count: over 60 test clips 0.16 s threw away three times as
+    /// many decodes as this does.
+    static let pauseFrames = 10
+    /// Speech this short after a pause is a click or a breath. The mouse button
+    /// that ends a dictation makes one.
+    static let blipFrames = 2
+    /// Less speech than this and there is nothing to decode yet.
+    private static let speechBeforePause = 15
+
+    /// True when the clip has speech in it and ends in a pause.
+    static func endsInPause(_ profile: Profile) -> Bool {
+        guard profile.frameCount > pauseFrames, !profile.isLikelySilent else { return false }
+        guard !profile.energies.suffix(pauseFrames).contains(where: { $0 >= profile.threshold })
+        else { return false }
+        return profile.energies.reduce(0) { $0 + ($1 >= profile.threshold ? 1 : 0) }
+            >= speechBeforePause
+    }
+
+    /// Whether two endings of the same clip hold the same speech: nothing but
+    /// quiet, or a blip, lies between them.
+    static func sameSpeech(_ profile: Profile, endingAt first: Int, or second: Int) -> Bool {
+        let from = max(0, min(first, second))
+        let to = min(profile.frameCount, max(first, second))
+        guard from < to else { return true }
+        let spoken = profile.energies[from..<to].reduce(0) {
+            $0 + ($1 >= profile.threshold ? 1 : 0)
+        }
+        return spoken <= blipFrames
+    }
+
+    // MARK: - Cutting
+
     /// Cuts in the middle of the pause, so both sides keep a margin of silence
     /// and neither ends on a clipped syllable.
     private static func cutIndex(silenceStart: Int, silenceEnd: Int) -> Int {

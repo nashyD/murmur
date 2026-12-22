@@ -37,7 +37,7 @@ print()
 
 // stop() must be safe even when nothing was ever started, and safe repeatedly.
 for attempt in 1...3 {
-    let (samples, duration) = recorder.stop()
+    let (samples, duration, _) = recorder.stop()
     print(String(format: "stop %d: %d samples, %.2fs", attempt, samples.count, duration))
 }
 
@@ -48,7 +48,7 @@ for cycle in 1...3 {
     do {
         try recorder.start()
         Thread.sleep(forTimeInterval: 0.2)
-        let (samples, duration) = recorder.stop()
+        let (samples, duration, _) = recorder.stop()
         print(String(format: "cycle %d: captured %d samples in %.2fs", cycle, samples.count, duration))
     } catch {
         let detail = (error as? RecorderError)?.errorDescription ?? error.localizedDescription

@@ -77,6 +77,17 @@ final class AudioRecorder {
     private var measuredSampleCount = 0
     /// Samples already handed to the transcriber as a finalized segment.
     private var emittedSampleCount = 0
+    /// The pause the speaker is in, if the audio up to it has been offered to
+    /// the transcriber. Guarded by `lock`, like the samples it points into.
+    private struct Pause {
+        let id: Int
+        /// `emittedSampleCount` at the time. A cut since then means the audio
+        /// that was offered is no longer what is left to decode.
+        let start: Int
+        let end: Int
+    }
+    private var pause: Pause?
+    private var pauseCount = 0
     private let lock = NSLock()
 
     private(set) var isRecording = false
@@ -106,8 +117,17 @@ final class AudioRecorder {
 
     /// Fires on the main queue with a finalized run of speech, cut at a pause,
     /// while recording continues. Lets a long dictation be most of the way
-    /// transcribed by the time the key comes up.
-    var onSegment: (([Float]) -> Void)?
+    /// transcribed by the time the key comes up. The number is the pause whose
+    /// audio holds the same speech, when there is one.
+    var onSegment: (([Float], Int?) -> Void)?
+
+    /// Fires on the main queue when the speaker pauses, with everything not yet
+    /// handed over. They may be about to let go of the key, so it is worth
+    /// starting on now. Nothing has been given away: if they carry on, the same
+    /// audio comes again as part of a longer piece.
+    var onPause: ((Int, [Float]) -> Void)?
+    /// Fires on the main queue when they carried on after that pause.
+    var onPauseEnded: ((Int) -> Void)?
 
     /// Fires on the main queue when the recording hit `maxDuration` and was
     /// stopped for the user. Whatever was captured is still worth keeping.
@@ -164,6 +184,7 @@ final class AudioRecorder {
         frameEnergies.removeAll(keepingCapacity: true)
         measuredSampleCount = 0
         emittedSampleCount = 0
+        pause = nil
         lock.unlock()
 
         resumeAttempts = 0
@@ -231,9 +252,10 @@ final class AudioRecorder {
     }
 
     /// Stops capture and returns whatever has not already been emitted as a
-    /// segment, along with the duration of the whole dictation.
+    /// segment, along with the duration of the whole dictation. `pause` is the
+    /// number of the pause that already covers it, if nothing was said since.
     @discardableResult
-    func stop() -> (samples: [Float], duration: TimeInterval) {
+    func stop() -> (samples: [Float], duration: TimeInterval, pause: Int?) {
         // Not gated on `isRecording`, so this also cleans up a partial start.
         stopSupervising()
         removeTap()
@@ -250,16 +272,18 @@ final class AudioRecorder {
         let tail = emittedSampleCount < samples.count
             ? Array(samples[emittedSampleCount...])
             : []
+        let covering = pauseCoveringLocked(end: samples.count)
         samples.removeAll(keepingCapacity: true)
         frameEnergies.removeAll(keepingCapacity: true)
         measuredSampleCount = 0
         emittedSampleCount = 0
+        pause = nil
         lock.unlock()
 
         level = 0
         DispatchQueue.main.async { [weak self] in self?.onLevel?(0) }
 
-        return wasRecording ? (tail, duration) : ([], 0)
+        return wasRecording ? (tail, duration, covering) : ([], 0, nil)
     }
 
     // MARK: - Supervision
@@ -324,13 +348,55 @@ final class AudioRecorder {
             return
         }
         let segment = Array(samples[emittedSampleCount..<boundary])
+        let covering = pauseCoveringLocked(end: boundary)
         emittedSampleCount = boundary
+        pause = nil
         lock.unlock()
 
         Log.debug(String(
             format: "streaming a %.1fs segment while recording continues",
             Double(segment.count) / Double(AudioAnalysis.sampleRate)))
-        DispatchQueue.main.async { [weak self] in self?.onSegment?(segment) }
+        DispatchQueue.main.async { [weak self] in self?.onSegment?(segment, covering) }
+    }
+
+    // MARK: - Pauses
+
+    private enum PauseChange {
+        case began(Int, [Float])
+        case ended(Int)
+    }
+
+    /// Notices the speaker pausing, or carrying on after a pause. Called with
+    /// the lock held, each time audio arrives.
+    private func updatePauseLocked() -> PauseChange? {
+        let start = emittedSampleCount / AudioAnalysis.frameLength
+        guard start < frameEnergies.count else { return nil }
+        let profile = AudioAnalysis.profile(fromEnergies: Array(frameEnergies[start...]))
+
+        if let current = pause {
+            let end = current.end / AudioAnalysis.frameLength - start
+            guard !AudioAnalysis.sameSpeech(
+                profile, endingAt: end, or: profile.frameCount) else { return nil }
+            pause = nil
+            return .ended(current.id)
+        }
+        guard AudioAnalysis.endsInPause(profile) else { return nil }
+        pauseCount += 1
+        pause = Pause(id: pauseCount, start: emittedSampleCount, end: measuredSampleCount)
+        return .began(pauseCount, Array(samples[emittedSampleCount..<measuredSampleCount]))
+    }
+
+    /// The pause whose audio says the same as everything waiting up to `end`.
+    /// Called with the lock held.
+    private func pauseCoveringLocked(end: Int) -> Int? {
+        guard let pause, pause.start == emittedSampleCount else { return nil }
+        let frame = AudioAnalysis.frameLength
+        let start = emittedSampleCount / frame
+        guard start < frameEnergies.count else { return nil }
+        let profile = AudioAnalysis.profile(fromEnergies: Array(frameEnergies[start...]))
+        return AudioAnalysis.sameSpeech(
+            profile, endingAt: pause.end / frame - start, or: end / frame - start)
+            ? pause.id : nil
     }
 
     // MARK: - Engine lifecycle
@@ -452,6 +518,7 @@ final class AudioRecorder {
         frameEnergies.removeAll(keepingCapacity: true)
         measuredSampleCount = 0
         emittedSampleCount = 0
+        pause = nil
         lock.unlock()
 
         level = 0
@@ -493,9 +560,18 @@ final class AudioRecorder {
         lock.lock()
         samples.append(contentsOf: chunk)
         measureNewFramesLocked()
+        let change = streamingEnabled ? updatePauseLocked() : nil
         lock.unlock()
 
         lastBufferAt = Date()
+        if let change {
+            DispatchQueue.main.async { [weak self] in
+                switch change {
+                case .began(let id, let audio): self?.onPause?(id, audio)
+                case .ended(let id): self?.onPauseEnded?(id)
+                }
+            }
+        }
         updateLevel(from: chunk)
     }
 
@@ -518,10 +594,11 @@ final class AudioRecorder {
         for sample in chunk { sum += sample * sample }
         let rms = sqrt(sum / Float(chunk.count))
 
-        // Map RMS onto a perceptual 0...1 range, then smooth so the meter does
-        // not strobe on every buffer.
+        // Map RMS onto a perceptual 0...1 range. It rises with the voice and
+        // falls a little slower, which keeps the pill from strobing without
+        // rounding off every syllable.
         let normalized = min(1.0, max(0.0, (20 * log10(max(rms, 1e-7)) + 50) / 50))
-        level = level * 0.7 + normalized * 0.3
+        level = max(normalized, level * 0.45 + normalized * 0.55)
 
         let snapshot = level
         DispatchQueue.main.async { [weak self] in self?.onLevel?(snapshot) }

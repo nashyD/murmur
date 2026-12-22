@@ -12,15 +12,20 @@ import Foundation
 final class MeetingTranscriber {
     private let engine: WhisperEngine
     private let formatter: TextFormatter
+    /// Rejoins sentences whisper broke at a pause, as dictation does.
+    private let mender: ((String) -> String)?
     private let work = DispatchQueue(label: "murmur.meeting", qos: .utility)
 
     private var tracks: [Speaker: Track] = [.me: Track(), .them: Track()]
     private var inFlight = 0
     private var origin: Date?
     private var finishing: (() -> Void)?
+    private var closed = false
 
     /// A new entry is ready. Called on the main queue.
     var onEntry: ((NoteEntry) -> Void)?
+    /// This many seconds of speech could not be transcribed. On the main queue.
+    var onLost: ((TimeInterval) -> Void)?
     /// The system track produced something audible. Called once, on the main queue.
     var onSystemAudioHeard: (() -> Void)?
     private var reportedSystemAudio = false
@@ -33,25 +38,57 @@ final class MeetingTranscriber {
     private static let pauseFrames = framesPerSecond * 7 / 10
     /// Quiet kept on each side of a turn so no consonant is clipped.
     private static let padFrames = framesPerSecond / 5
-    /// Anything shorter than this is a click or a cough, not a word.
-    private static let shortestTurnFrames = framesPerSecond * 3 / 10
+    /// Anything shorter than this is a click or a knock, not a word.
+    private static let shortestTurnFrames = framesPerSecond / 5
     /// Whisper's window is 30 s. A turn that runs longer is cut at a breath
     /// before it gets there, so the end of it is never lost.
     private static let longestTurnFrames = framesPerSecond * 28
     /// Silence held back while waiting, so a turn that starts next has its pad.
     private static let quietKeptFrames = framesPerSecond
+    /// How much new audio is worth looking at. The system track arrives in
+    /// slivers of a hundredth of a second, and a turn cannot end in one.
+    private static let framesPerLook = framesPerSecond / 10
 
     private struct Track {
         var pending: [Float] = []
+        /// The level of each whole frame in `pending`, measured once as it
+        /// arrives. Measuring all of a long turn again for every sliver of
+        /// audio kept a core busy for the length of a meeting.
+        var energies: [Float] = []
+        var framesSeen = 0
         /// Samples already handed off or dropped, which makes the position of
         /// `pending[0]` in the meeting a matter of arithmetic.
         var consumed = 0
         var lastText = ""
+        /// The last piece ended because it was too long, not because the
+        /// speaker stopped, so the next one carries on its sentence.
+        var cutMidSpeech = false
+
+        mutating func append(_ samples: [Float]) {
+            pending.append(contentsOf: samples)
+            let whole = pending.count / MeetingTranscriber.frame
+            guard whole > energies.count else { return }
+            let from = energies.count * MeetingTranscriber.frame
+            energies += AudioAnalysis.frameEnergies(
+                of: Array(pending[from..<(whole * MeetingTranscriber.frame)]))
+        }
+
+        /// `count` is a whole number of frames, or everything there is.
+        mutating func drop(_ count: Int) {
+            let count = min(count, pending.count)
+            pending.removeFirst(count)
+            energies.removeFirst(min(count / MeetingTranscriber.frame, energies.count))
+            framesSeen = 0
+            consumed += count
+        }
     }
 
-    init(engine: WhisperEngine, formatter: TextFormatter) {
+    init(
+        engine: WhisperEngine, formatter: TextFormatter, mender: ((String) -> String)? = nil
+    ) {
         self.engine = engine
         self.formatter = formatter
+        self.mender = mender
     }
 
     /// Marks the moment the meeting started. Audio that arrives with a time is
@@ -69,8 +106,16 @@ final class MeetingTranscriber {
         guard !samples.isEmpty else { return }
         work.async {
             self.align(speaker, incoming: samples.count, at: time)
-            self.tracks[speaker]?.pending.append(contentsOf: samples)
+            // Capture is told to stop without waiting for it, so a last sliver
+            // can arrive after the end.
+            guard !self.closed else { return }
+            self.tracks[speaker]?.append(samples)
+            guard let track = self.tracks[speaker],
+                  track.energies.count - track.framesSeen >= Self.framesPerLook else { return }
             self.cutIfReady(speaker, flushing: false)
+            if let count = self.tracks[speaker]?.energies.count {
+                self.tracks[speaker]?.framesSeen = count
+            }
         }
     }
 
@@ -99,6 +144,7 @@ final class MeetingTranscriber {
     /// piece has been turned into text.
     func finish(completion: @escaping () -> Void) {
         work.async {
+            self.closed = true
             self.cutIfReady(.me, flushing: true)
             self.cutIfReady(.them, flushing: true)
             if self.inFlight == 0 {
@@ -118,20 +164,21 @@ final class MeetingTranscriber {
         var piece: Range<Int>?
         /// How many samples leave the front of `pending`.
         var drop: Int
+        /// Made in the middle of speech, because the turn ran too long.
+        var midSpeech = false
     }
 
     private func cutIfReady(_ speaker: Speaker, flushing: Bool) {
         while let cut = nextCut(speaker, flushing: flushing), cut.drop > 0 {
-            guard var track = tracks[speaker] else { return }
+            guard let track = tracks[speaker] else { return }
             if let range = cut.piece {
                 let piece = Array(track.pending[range])
                 let start = Double(track.consumed + range.lowerBound)
                     / Double(AudioAnalysis.sampleRate)
-                decode(piece, speaker: speaker, start: start)
+                decode(piece, speaker: speaker, start: start, continues: track.cutMidSpeech)
+                tracks[speaker]?.cutMidSpeech = cut.midSpeech
             }
-            track.pending.removeFirst(min(cut.drop, track.pending.count))
-            track.consumed += cut.drop
-            tracks[speaker] = track
+            tracks[speaker]?.drop(cut.drop)
         }
     }
 
@@ -140,7 +187,7 @@ final class MeetingTranscriber {
     /// be woven back together in the order people actually spoke.
     private func nextCut(_ speaker: Speaker, flushing: Bool) -> Cut? {
         guard let track = tracks[speaker], !track.pending.isEmpty else { return nil }
-        let energies = AudioAnalysis.frameEnergies(of: track.pending)
+        let energies = track.energies
         let frames = energies.count
         guard frames > 0 else {
             return flushing ? Cut(piece: nil, drop: track.pending.count) : nil
@@ -202,7 +249,7 @@ final class MeetingTranscriber {
                breath > from * Self.frame, breath <= limit {
                 cut = breath
             }
-            return Cut(piece: (from * Self.frame)..<cut, drop: cut)
+            return Cut(piece: (from * Self.frame)..<cut, drop: cut, midSpeech: true)
         }
 
         // A turn in progress. Shed the quiet in front of it and wait.
@@ -211,36 +258,80 @@ final class MeetingTranscriber {
 
     // MARK: - Decoding
 
-    private func decode(_ piece: [Float], speaker: Speaker, start: TimeInterval) {
+    /// - Parameter continues: the piece before this one was cut off mid-speech.
+    private func decode(
+        _ piece: [Float], speaker: Speaker, start: TimeInterval, continues: Bool
+    ) {
         let seconds = Double(piece.count) / Double(AudioAnalysis.sampleRate)
-        let profile = AudioAnalysis.profile(of: piece)
 
-        // Most of a meeting track is the other person talking, which on this
-        // track is silence. Silence is never sent to the decoder: it costs a
-        // second of GPU and whisper answers it with an invented sentence.
-        guard seconds >= 0.4, !profile.isLikelySilent else { return }
-
+        // `nextCut` only hands over stretches it found speech in, measured
+        // against the quiet around them. They are not measured again here: on
+        // its own a word is mostly loud, which is also what steady noise looks
+        // like, and real replies were being thrown away for it.
         if speaker == .them, !reportedSystemAudio {
             reportedSystemAudio = true
             DispatchQueue.main.async { self.onSystemAudioHeard?() }
         }
 
         inFlight += 1
-        let context = tracks[speaker]?.lastText
-        engine.transcribe(samples: piece, continuing: context) { [weak self] result in
+        run(Piece(
+            samples: piece, speaker: speaker, start: start, seconds: seconds,
+            continues: continues, context: tracks[speaker]?.lastText))
+    }
+
+    private struct Piece {
+        let samples: [Float]
+        let speaker: Speaker
+        let start: TimeInterval
+        let seconds: TimeInterval
+        let continues: Bool
+        let context: String?
+        var isRetry = false
+    }
+
+    /// What whisper writes for a knock on the desk or a chair being moved,
+    /// which in a meeting happens all the time. Nobody says any of these and
+    /// nothing else, unlike "yes", "no" and "okay", which are answers.
+    private static let emptyAlone: Set<String> = [
+        "you", "the", "a", "and", "so", "i", "uh", "um", "mm", "hmm",
+    ]
+
+    static func saysNothing(_ text: String) -> Bool {
+        emptyAlone.contains(text.lowercased().filter(\.isLetter))
+    }
+
+    private func run(_ piece: Piece) {
+        engine.transcribe(samples: piece.samples, continuing: piece.context, lane: .meeting) {
+            [weak self] result in
             guard let self else { return }
             var entry: NoteEntry?
-            if case .success(let transcription) = result, !transcription.definitelySilent {
-                let text = self.formatter.format(
-                    transcription.text, likelySilent: transcription.likelySilent)
-                if !text.isEmpty {
+            switch result {
+            case .success(let transcription):
+                let raw = self.mender?(transcription.text) ?? transcription.text
+                let text = transcription.definitelySilent
+                    ? "" : self.formatter.format(raw, likelySilent: transcription.likelySilent)
+                if !text.isEmpty, !Self.saysNothing(text) {
                     entry = NoteEntry(
-                        start: start, end: start + seconds, speaker: speaker, text: text)
+                        start: piece.start, end: piece.start + piece.seconds,
+                        speaker: piece.speaker, text: text, continues: piece.continues)
                 }
+            case .failure(let error):
+                Log.warn(String(
+                    format: "meeting notes: %.1fs piece failed (%@)%@", piece.seconds,
+                    error.message, piece.isRetry ? "; giving up on it" : "; trying it again"))
+                if !piece.isRetry {
+                    var again = piece
+                    again.isRetry = true
+                    self.run(again)
+                    return
+                }
+                // Said out loud in the notes. A gap nobody mentions reads as a
+                // silence that never happened.
+                self.onLost?(piece.seconds)
             }
             if let entry { self.onEntry?(entry) }
             self.work.async {
-                if let entry { self.tracks[speaker]?.lastText = entry.text }
+                if let entry { self.tracks[piece.speaker]?.lastText = entry.text }
                 self.inFlight -= 1
                 if self.inFlight == 0, let done = self.finishing {
                     self.finishing = nil

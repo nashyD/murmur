@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 // Realistic whisper output for dictated speech, paired with what should land
@@ -232,6 +233,121 @@ let sameSpeaker = notes([
     entry(11, .me, "Second point."),
     entry(200, .me, "Much later."),
 ])
+// A long answer that happens to contain every word of a short reply.
+let longAnswer = "I think the budget is fine, and that is what they said it would be. "
+    + "The team would rather work on this in the spring, but it could work now."
+let realReply = notes([
+    entry(0, .them, longAnswer, length: 20),
+    entry(18, .me, "I think that would work."),
+])
+// One echo, cut across two pieces of what the far end said.
+let straddling = notes([
+    entry(0, .them, "We shipped the importer on Monday"),
+    entry(10.8, .them, "and the error rate dropped by half."),
+    entry(1, .me, "We shipped the importer on Monday and the error rate dropped by half.", length: 19),
+])
+var cutMidSentence = notes([entry(0, .me, "So the plan is to move the", length: 28)])
+cutMidSentence.add(NoteEntry(
+    start: 28, end: 40, speaker: .me, text: "Review to Thursday.", continues: true))
+var cutInsideWord = notes([entry(0, .them, "Then we can finally turn.", length: 28)])
+cutInsideWord.add(NoteEntry(
+    start: 28, end: 32, speaker: .them, text: "Turn off the old script on the laptop.",
+    continues: true))
+var withGaps = outOfOrder
+var neverHeardThem = MeetingNotes(startedAt: Date(timeIntervalSince1970: 0))
+neverHeardThem.lostSystemAudio = true
+withGaps.lostMicrophone = true
+withGaps.lostSeconds = 12.4
+
+// MARK: - Notes on disk
+
+let notesSandbox = FileManager.default.temporaryDirectory
+    .appendingPathComponent("murmur-notes-\(ProcessInfo.processInfo.processIdentifier)")
+let notesFolder = notesSandbox.appendingPathComponent("chosen")
+let notesFallback = notesSandbox.appendingPathComponent("fallback")
+/// A file where the folder should be, which is a folder nothing can be saved in.
+let blockedFolder = notesSandbox.appendingPathComponent("blocked")
+try! FileManager.default.createDirectory(at: notesSandbox, withIntermediateDirectories: true)
+try! Data("x".utf8).write(to: blockedFolder)
+
+func contents(_ url: URL?) -> String? { url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
+func waited<T>(_ work: (@escaping (T) -> Void) -> Void) -> T {
+    var value: T?
+    work { value = $0 }
+    while value == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+    return value!
+}
+func saved(_ file: NotesFile, _ text: String) -> URL? { waited { file.write(text, completion: $0) } }
+
+let firstMeeting = NotesFile(name: "Same minute", folder: notesFolder, fallback: notesFallback)
+let secondMeeting = NotesFile(name: "Same minute", folder: notesFolder, fallback: notesFallback)
+let firstURL = saved(firstMeeting, "first")
+let secondURL = saved(secondMeeting, "second")
+_ = saved(firstMeeting, "first, longer")
+
+var notesProblems: [NotesFile.Problem] = []
+let movedMeeting = NotesFile(name: "Moved", folder: blockedFolder, fallback: notesFallback)
+movedMeeting.onProblem = { notesProblems.append($0) }
+let movedURL = saved(movedMeeting, "kept")
+let lostMeeting = NotesFile(name: "Lost", folder: blockedFolder, fallback: blockedFolder)
+lostMeeting.onProblem = { notesProblems.append($0) }
+let lostURL = saved(lostMeeting, "gone")
+_ = saved(lostMeeting, "gone again")
+
+let untouched = NotesFile(name: "Untouched", folder: notesFolder, fallback: notesFallback)
+_ = saved(untouched, "transcript")
+let untouchedURL: URL? = waited { untouched.finish(with: "transcript + summary", summary: "s", completion: $0) }
+let edited = NotesFile(name: "Edited", folder: notesFolder, fallback: notesFallback)
+let editedURL = saved(edited, "transcript")
+try! Data("my own edits".utf8).write(to: editedURL!)
+let besideURL: URL? = waited { edited.finish(with: "transcript + summary", summary: "the summary", completion: $0) }
+
+// MARK: - Channels and streams
+
+/// A stereo buffer with a voice on the right and nothing on the left.
+let rightOnly: AVAudioPCMBuffer = {
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800)!
+    buffer.frameLength = 4800
+    for frame in 0..<4800 {
+        buffer.floatChannelData![0][frame] = 0
+        buffer.floatChannelData![1][frame] = sinf(Float(frame) * 0.05)
+    }
+    return buffer
+}()
+let mixedDown = MonoConverter.mono(rightOnly)
+let resampled = MonoConverter(sampleRate: 48000)!.convert(mixedDown)
+
+/// What a device made of a headset and a tap delivers: the headset's own
+/// microphone first, then what the Mac is playing.
+func lastStream(ofStreams streams: [[Float]]) -> [Float] {
+    let list = AudioBufferList.allocate(maximumBuffers: streams.count)
+    let stores = streams.map { samples -> UnsafeMutableBufferPointer<Float> in
+        let store = UnsafeMutableBufferPointer<Float>.allocate(capacity: samples.count)
+        _ = store.initialize(from: samples)
+        return store
+    }
+    defer { stores.forEach { $0.deallocate() }; free(list.unsafeMutablePointer) }
+    for (index, store) in stores.enumerated() {
+        list[index] = AudioBuffer(
+            mNumberChannels: 1, mDataByteSize: UInt32(store.count * 4), mData: store.baseAddress)
+    }
+    return MonoConverter.lastStream(list.unsafePointer)
+}
+
+// MARK: - Pauses while the key is down
+
+/// Frame levels: quiet at 0.002, speech at 0.05.
+func levels(_ parts: (speech: Bool, frames: Int)...) -> AudioAnalysis.Profile {
+    var energies: [Float] = []
+    for part in parts {
+        for index in 0..<part.frames {
+            energies.append((part.speech ? 0.05 : 0.002) * (index % 2 == 0 ? 1 : 1.1))
+        }
+    }
+    return AudioAnalysis.profile(fromEnergies: energies)
+}
+
 var summarized = outOfOrder
 summarized.duration = 125
 summarized.title = "Review moved to Thursday"
@@ -358,7 +474,17 @@ let llmChecks: [(name: String, pass: Bool)] = [
         && decoded(#"{"hotkey":"rightOption","llmModel":"claude-haiku-4-5"}"#)?.llmModel
             == "claude-haiku-4-5"),
     ("the default model lives in Application Support",
-     Config.default.modelPath.hasSuffix("Application Support/Murmur/models/ggml-large-v3-turbo.bin")),
+     Config.default.modelPath.contains("Application Support/Murmur/models/ggml-large-v3-turbo")),
+    ("a new install downloads the compact model, and an old one keeps the file it has", {
+        let folder = ModelStore.directory
+        func has(_ index: Int) -> Bool {
+            FileManager.default.fileExists(
+                atPath: folder.appendingPathComponent(ModelStore.known[index].fileName).path)
+        }
+        let expected = !has(1) && has(0) ? ModelStore.known[0] : ModelStore.known[1]
+        return (Config.default.modelPath as NSString).lastPathComponent == expected.fileName
+            && ModelStore.standard.fileName == ModelStore.known[1].fileName
+    }()),
     ("the default model is one Murmur knows how to fetch and verify",
      ModelStore.knownModel(forPath: Config.default.modelPath)?.sha256.count == 64),
 
@@ -381,6 +507,56 @@ let llmChecks: [(name: String, pass: Bool)] = [
         && withEcho.turns.last?.text == "That is good news."),
     ("and dropped when the microphone copy arrived first",
      echoFirst.turns.count == 1 && echoFirst.turns.first?.speaker == .them),
+    ("an echo cut across two pieces of the far end is still dropped",
+     straddling.turns.map(\.speaker) == [.them]),
+    ("a real reply made of words from a long answer is kept",
+     realReply.turns.contains { $0.speaker == .me }),
+    ("a turn cut for length is joined back into one sentence",
+     cutMidSentence.turns.first?.text == "So the plan is to move the review to Thursday."),
+    ("a word the cut fell inside is written once",
+     cutInsideWord.turns.first?.text
+        == "Then we can finally turn off the old script on the laptop."),
+    ("notes say when part of the meeting is missing",
+     withGaps.markdown(timeZone: utc).contains("The microphone stopped working for part")
+        && withGaps.markdown(timeZone: utc).contains("About 12 seconds of speech")
+        && outOfOrder.gapsNote == nil),
+    ("notes say when the other side was never recorded",
+     neverHeardThem.markdown(timeZone: utc).contains("only the microphone is here")),
+    ("two meetings in the same minute get a file each",
+     firstURL != secondURL && contents(firstURL) == "first, longer"
+        && contents(secondURL) == "second"),
+    ("notes that cannot go in the chosen folder are saved elsewhere, and it says so",
+     contents(movedURL) == "kept" && movedURL.map { notesProblems.contains(.movedTo($0)) } == true),
+    ("notes that cannot be saved at all say so once",
+     lostURL == nil && notesProblems.filter {
+        if case .cannotSave = $0 { return true } else { return false }
+     }.count == 1),
+    ("the summary goes into notes nobody has touched",
+     contents(untouchedURL) == "transcript + summary"),
+    ("notes edited before the summary arrived are left alone",
+     contents(editedURL) == "my own edits" && contents(besideURL) == "the summary"
+        && besideURL?.lastPathComponent == "Edited summary.md"),
+
+    ("a voice on the right channel alone is heard",
+     mixedDown.count == 4800 && (mixedDown.map(abs).max() ?? 0) > 0.45
+        && (resampled.map(abs).max() ?? 0) > 0.4),
+    ("the tap is told apart from a headset's own microphone",
+     lastStream(ofStreams: [[0.9, 0.9], [0.1, 0.2]]) == [0.1, 0.2]),
+
+    ("a quarter second of quiet after speech is a pause",
+     AudioAnalysis.endsInPause(levels((false, 10), (true, 60), (false, 13)))),
+    ("the gap between two words is not",
+     !AudioAnalysis.endsInPause(levels((false, 10), (true, 60), (false, 8)))),
+    ("quiet with nothing said before it is not",
+     !AudioAnalysis.endsInPause(levels((false, 60)))
+        && !AudioAnalysis.endsInPause(levels((false, 40), (true, 5), (false, 20)))),
+    ("a click after a pause changes nothing",
+     AudioAnalysis.sameSpeech(
+        levels((false, 10), (true, 60), (false, 20), (true, 2), (false, 3)), endingAt: 83, or: 95)),
+    ("another word after a pause does",
+     !AudioAnalysis.sameSpeech(
+        levels((false, 10), (true, 60), (false, 20), (true, 9), (false, 3)), endingAt: 83, or: 102)),
+
     ("two people agreeing at once is not an echo",
      !MeetingNotes.echoes("yeah okay", of: "yeah okay sounds good")),
     ("different words at the same moment are both kept",
@@ -749,7 +925,153 @@ let mendChecks: [(name: String, pass: Bool)] = stopChecks + reviewChecks + [
      breathlessCut.map { $0 > 12 && $0 < 12.3 } ?? false),
 ]
 
-for check in mendChecks {
+// MARK: - Settings window
+
+func settle(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+var savedByWindow: [Config] = []
+let settingsModel = SettingsModel(config: .default)
+settingsModel.onChange = { savedByWindow.append($0) }
+settingsModel.config.notesDirectory = "~/a"
+settingsModel.config.notesDirectory = "~/ab"
+// The app hears of something else before the typing has been saved.
+settingsModel.sync(.default)
+let typingKept = settingsModel.config.notesDirectory == "~/ab"
+settle(0.5)
+let savedOnce = savedByWindow.map(\.notesDirectory) == ["~/ab"]
+
+// Changing something else leaves the word list in the file exactly as it was.
+let wordsLeftAlone = savedByWindow.last?.vocabularyPrompt == Config.default.vocabularyPrompt
+    && savedByWindow.last?.vocabulary == Config.default.vocabulary
+
+// The two lists in the file are one list on screen.
+let shownWords = settingsModel.words.map(\.text)
+let oneWordList = shownWords
+    == ["GitHub", "macOS", "JavaScript", "Next.js", "API", "repo", "webhook"]
+    && settingsModel.words[0].heard == ["Git Hub", "github"]
+
+settingsModel.newWord = " Supabase , github,"
+settingsModel.addNewWord()
+settle(0.5)
+let wordAdded = settingsModel.newWord.isEmpty
+    && savedByWindow.last?.vocabularyPrompt
+        == "github, macOS, JavaScript, Next.js, API, repo, webhook, Supabase."
+
+settingsModel.words.removeAll { $0.text == "repo" || $0.text == "github" }
+settle(0.5)
+let wordRemoved = savedByWindow.last?.vocabularyPrompt
+        == "macOS, JavaScript, Next.js, API, webhook, Supabase."
+    && savedByWindow.last?.vocabulary["Git Hub"] == nil
+    && savedByWindow.last?.vocabulary["Mac OS"] == "macOS"
+
+// A wrong spelling is only a replacement once both halves are there.
+let supabase = settingsModel.words.count - 1
+settingsModel.words[supabase].heard = ["super base", ""]
+settingsModel.words[supabase].text = ""
+settle(0.5)
+settingsModel.sync(settingsModel.config)
+let halfRowKept = settingsModel.words[supabase].heard == ["super base", ""]
+    && savedByWindow.last?.vocabulary["super base"] == nil
+    && savedByWindow.last?.vocabulary[""] == nil
+settingsModel.words[supabase].text = "Supabase"
+settingsModel.newWord = "Vercel"
+settingsModel.flush()
+let finishedRowSaved = savedByWindow.last?.vocabulary["super base"] == "Supabase"
+    && savedByWindow.last?.vocabularyPrompt.hasSuffix("Supabase, Vercel.") == true
+let savesBefore = savedByWindow.count
+settle(0.5)
+let flushedOnce = savedByWindow.count == savesBefore
+
+// One switch for Claude. It never says on while nothing could be sent.
+let offWithoutKey = !settingsModel.usesClaude && settingsModel.config.llmFormatting
+settingsModel.usesClaude = true
+let asksForKey = settingsModel.isAskingForKey
+settingsModel.keySource = "a key"
+settingsModel.isAskingForKey = false
+let onWithKey = settingsModel.usesClaude
+settingsModel.usesClaude = false
+let bothOff = !settingsModel.usesClaude && !settingsModel.config.llmFormatting
+    && !settingsModel.config.notesSummary && !settingsModel.isAskingForKey
+
+// The dictation key and the mouse button behind it are one menu.
+settingsModel.key = .newMouse
+let mouseWaits = settingsModel.config.isWaitingForMouseButton && settingsModel.key == .newMouse
+settingsModel.config.hotkeyMouseButton = 4
+let mouseChosen = settingsModel.key == .mouse
+settingsModel.key = .keyboard(.fn)
+let keyChosen = settingsModel.config.hotkey == .fn
+settingsModel.flush()
+let savesBeforeHandEdit = savedByWindow.count
+
+var editedByHand = settingsModel.config
+editedByHand.vocabulary = ["a": "b"]
+editedByHand.vocabularyPrompt = "b"
+settingsModel.sync(editedByHand)
+settle(0.5)
+let handEditShown = settingsModel.words.map(\.heard) == [["a"]]
+    && savedByWindow.count == savesBeforeHandEdit
+
+/// Runs the pill for a while and says how many points wide its body is.
+func pillSettled(_ mode: Pill.Mode) -> Bool {
+    let pill = Pill()
+    pill.show(.recording)
+    for _ in 0..<60 { pill.hear(0.5); pill.step(1.0 / 60) }
+    pill.show(mode)
+    for _ in 0..<60 { pill.step(1.0 / 60) }
+    let up = !pill.isGone
+    pill.leave()
+    for _ in 0..<60 { pill.step(1.0 / 60) }
+    return up && pill.isGone
+}
+
+/// The most and least the pill opens over six seconds of the same syllables,
+/// said into a microphone whose stressed words come in at `peak` RMS.
+func pillRange(peak: Float, floor: Float) -> (loud: CGFloat, quiet: CGFloat) {
+    let pill = Pill()
+    pill.show(.recording)
+    var loud: CGFloat = 0, quiet: CGFloat = 1
+    for tick in 0..<360 {
+        // Four syllables a second, then a breath every two seconds.
+        let time = Float(tick) / 60
+        let breath = time.truncatingRemainder(dividingBy: 2) > 1.6
+        let shape = breath ? 0 : pow(abs(sin(time * 4 * .pi)), 0.7)
+        let rms = max(floor, peak * shape)
+        if tick % 5 == 0 { pill.hear(min(1, max(0, (20 * log10(rms) + 50) / 50))) }
+        pill.step(1.0 / 60)
+        if tick > 120 { loud = max(loud, pill.reaction); quiet = min(quiet, pill.reaction) }
+    }
+    return (loud, quiet)
+}
+let quietMicrophone = pillRange(peak: 0.019, floor: 0.0025)
+let loudMicrophone = pillRange(peak: 0.16, floor: 0.0034)
+let emptyRoom = pillRange(peak: 0.0025, floor: 0.0025)
+
+let windowChecks: [(name: String, pass: Bool)] = [
+    ("the pill opens as far for a quiet microphone as for a loud one",
+     quietMicrophone.loud > 0.6 && loudMicrophone.loud > 0.6
+        && abs(quietMicrophone.loud - loudMicrophone.loud) < 0.25),
+    ("the pill settles between phrases on both",
+     quietMicrophone.quiet < 0.08 && loudMicrophone.quiet < 0.08),
+    ("room noise does not move the pill", emptyRoom.loud < 0.05),
+    ("typing in settings is not undone by the app", typingKept),
+    ("typing is saved once, when it stops", savedOnce),
+    ("changing one setting leaves the word list in the file untouched", wordsLeftAlone),
+    ("names and corrections show up as one list", oneWordList),
+    ("a word typed in the box is added once, in the spelling typed last", wordAdded),
+    ("removing a word removes its corrections with it", wordRemoved),
+    ("the Claude switch is off without a key, and asks for one", offWithoutKey && asksForKey),
+    ("the Claude switch covers cleanup and summaries together", onWithKey && bothOff),
+    ("choosing a key and choosing a mouse button are one menu",
+     mouseWaits && mouseChosen && keyChosen),
+    ("a half-typed correction stays on screen and out of the file", halfRowKept),
+    ("closing the window saves the last thing typed, once", finishedRowSaved && flushedOnce),
+    ("a hand edit shows up without being saved back", handEditShown),
+    ("the pill comes and goes in every state",
+     [.transcribing, .message("Nothing heard"), .done("3 words")].allSatisfy(pillSettled)),
+]
+
+print("  pill range: quiet mic \(quietMicrophone), loud mic \(loudMicrophone), room \(emptyRoom)")
+for check in mendChecks + windowChecks {
     if check.pass {
         passed += 1
         print("  ok   \(check.name)")

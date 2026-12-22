@@ -11,7 +11,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$ROOT/Murmur.app"
+SRC="$ROOT/build.noindex/Murmur.app"
 DEST="/Applications/Murmur.app"
 LABEL="com.nashdavis.murmur"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"

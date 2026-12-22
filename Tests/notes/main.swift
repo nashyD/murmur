@@ -67,7 +67,8 @@ guard FileManager.default.fileExists(atPath: config.modelPath) else {
 
 WhisperEngine.captureLibraryLogging()
 let engine = WhisperEngine(config: config)
-let transcriber = MeetingTranscriber(engine: engine, formatter: TextFormatter(config: config))
+let transcriber = MeetingTranscriber(
+    engine: engine, formatter: TextFormatter(config: config), mender: { SentenceMender.mend($0) })
 var notes = MeetingNotes(startedAt: Date())
 notes.capturedSystemAudio = true
 transcriber.onEntry = { entry in

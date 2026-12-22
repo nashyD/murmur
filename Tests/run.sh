@@ -52,7 +52,12 @@ swiftc -O -module-name FormatterTest \
   "$ROOT/Sources/LLMFormatter.swift" \
   "$ROOT/Sources/Credentials.swift" \
   "$ROOT/Sources/MeetingNotes.swift" \
+  "$ROOT/Sources/NotesFile.swift" \
+  "$ROOT/Sources/MonoConverter.swift" \
   "$ROOT/Sources/NotesSummarizer.swift" \
+  "$ROOT/Sources/Pill.swift" \
+  "$ROOT/Sources/OverlayWindow.swift" \
+  "$ROOT/Sources/SettingsWindow.swift" \
   "$ROOT/Tests/main.swift" \
   -o "$OUT/murmur_fmt_test" || exit 1
 "$OUT/murmur_fmt_test" || status=1
@@ -86,32 +91,44 @@ SAMPLE="${1:-$WHISPER/samples/jfk.wav}"
 # of sync with the API until the day someone actually needs one.
 echo
 echo "==> Standalone harnesses compile"
-for harness in whisper recorder engine cleanup download notes punctuation; do
-  # Output is captured rather than piped: a pipeline's status is the last
-  # command's, and `grep -v` reports failure when a clean build prints nothing.
-  if output=$(swiftc -O -module-name Check \
-      -import-objc-header "$ROOT/Sources/Bridging.h" \
-      -Xcc -I"$WHISPER/include" -Xcc -I"$WHISPER/ggml/include" \
-      "$ROOT/Sources/Config.swift" \
-      "$ROOT/Sources/ModelStore.swift" \
-      "$ROOT/Sources/Diagnostics.swift" \
-      "$ROOT/Sources/AudioAnalysis.swift" \
-      "$ROOT/Sources/TextFormatter.swift" \
-      "$ROOT/Sources/SentenceMender.swift" \
-      "$ROOT/Sources/WhisperEngine.swift" \
-      "$ROOT/Sources/AudioRecorder.swift" \
-      "$ROOT/Sources/LLMFormatter.swift" \
-      "$ROOT/Sources/Credentials.swift" \
-      "$ROOT/Sources/MeetingNotes.swift" \
-      "$ROOT/Sources/MeetingTranscriber.swift" \
-      "$ROOT/Sources/NotesSummarizer.swift" \
-      "$ROOT/Tests/$harness/main.swift" \
-      "${LINK_ARGS[@]}" "${FRAMEWORK_ARGS[@]}" -lc++ \
-      -o "$OUT/murmur_${harness}_test" 2>&1); then
+# Four at a time: each is a whole-module build of its own.
+compile_harness() {
+  swiftc -O -module-name Check \
+    -import-objc-header "$ROOT/Sources/Bridging.h" \
+    -Xcc -I"$WHISPER/include" -Xcc -I"$WHISPER/ggml/include" \
+    "$ROOT/Sources/Config.swift" \
+    "$ROOT/Sources/ModelStore.swift" \
+    "$ROOT/Sources/Diagnostics.swift" \
+    "$ROOT/Sources/AudioAnalysis.swift" \
+    "$ROOT/Sources/TextFormatter.swift" \
+    "$ROOT/Sources/SentenceMender.swift" \
+    "$ROOT/Sources/WhisperEngine.swift" \
+    "$ROOT/Sources/AudioRecorder.swift" \
+    "$ROOT/Sources/LLMFormatter.swift" \
+    "$ROOT/Sources/Credentials.swift" \
+    "$ROOT/Sources/MeetingNotes.swift" \
+    "$ROOT/Sources/MeetingTranscriber.swift" \
+    "$ROOT/Sources/NotesSummarizer.swift" \
+    "$ROOT/Tests/$1/main.swift" \
+    "${LINK_ARGS[@]}" "${FRAMEWORK_ARGS[@]}" -lc++ \
+    -o "$OUT/murmur_$1_test" >"$OUT/murmur_$1_build.log" 2>&1
+  echo $? >"$OUT/murmur_$1_build.status"
+}
+
+HARNESSES=(whisper recorder engine cleanup download notes punctuation speed)
+for ((i = 0; i < ${#HARNESSES[@]}; i += 4)); do
+  for harness in "${HARNESSES[@]:i:4}"; do
+    rm -f "$OUT/murmur_${harness}_build.status"
+    compile_harness "$harness" &
+  done
+  wait
+done
+for harness in "${HARNESSES[@]}"; do
+  if [ "$(cat "$OUT/murmur_${harness}_build.status" 2>/dev/null)" = 0 ]; then
     echo "  ok   $harness"
   else
     echo "  FAIL $harness"
-    echo "$output" | grep "error:" | head -5
+    grep "error:" "$OUT/murmur_${harness}_build.log" | head -5
     status=1
   fi
 done

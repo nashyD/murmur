@@ -231,6 +231,35 @@ guard FileManager.default.fileExists(atPath: config.modelPath) else {
 
 section("Decoding")
 
+// A clip gets room for speech far faster than anyone talks, and no limit at
+// all once the clip is long enough for whisper's own 220 to be the lower one.
+check("a one second clip may produce 52 tokens", WhisperEngine.tokenLimit(audioSeconds: 1) == 52)
+check("a ten second clip may produce 160 tokens",
+      WhisperEngine.tokenLimit(audioSeconds: 10) == 160)
+check("the limit stays above the 32 tokens whisper needs to spot a loop",
+      WhisperEngine.tokenLimit(audioSeconds: 0) > 32)
+check("a fifteen second clip keeps whisper's own limit",
+      WhisperEngine.tokenLimit(audioSeconds: 15) == 0
+          && WhisperEngine.tokenLimit(audioSeconds: 60) == 0)
+
+let timingLines = [
+    "whisper_print_timings:     load time =   812.40 ms",
+    "whisper_print_timings:     fallbacks =   2 p /   1 h",
+    "whisper_print_timings:      mel time =     5.10 ms",
+    "whisper_print_timings:   sample time =    80.00 ms /    45 runs (     1.78 ms per run)",
+    "whisper_print_timings:   encode time =   742.00 ms /     1 runs (   742.00 ms per run)",
+    "whisper_print_timings:   decode time =    10.00 ms /     2 runs (     5.00 ms per run)",
+    "whisper_print_timings:   batchd time =   150.00 ms /    43 runs (     3.49 ms per run)",
+    "whisper_print_timings:   prompt time =    10.00 ms /     1 runs (    10.00 ms per run)",
+    "whisper_print_timings:    total time =  1004.00 ms",
+]
+let parsedTimings = StageTimings.parse(timingLines)
+check("whisper's timing report is read into encoder, decoder and retries",
+      abs(parsedTimings.encode - 0.742) < 0.0001 && abs(parsedTimings.decode - 0.250) < 0.0001
+          && parsedTimings.fallbacks == 3,
+      String(format: "encoder %.3fs, decoder %.3fs, %d retries",
+             parsedTimings.encode, parsedTimings.decode, parsedTimings.fallbacks))
+
 let formatter = TextFormatter(config: config)
 let engine = WhisperEngine(config: config)
 
@@ -292,6 +321,13 @@ case .success(let transcription):
     check("speech decodes to something", !baseline.isEmpty,
           String(format: "%.1fx realtime", transcription.realtimeFactor))
     check("speech is not reported as silent", !transcription.likelySilent)
+    check("the decode reports its encoder and decoder time",
+          transcription.stages.encode > 0 && transcription.stages.decode > 0
+              && transcription.stages.encode + transcription.stages.decode
+                  <= transcription.elapsed + 0.05,
+          String(format: "encoder %.2fs, decoder %.2fs of %.2fs",
+                 transcription.stages.encode, transcription.stages.decode,
+                 transcription.elapsed))
     print("       \(baseline)")
 case .failure(let error):
     check("speech decodes to something", false, error.message)
@@ -483,6 +519,82 @@ check("a long dictation is cut into segments", cuts.count >= 3,
 check("the wait after releasing the key is far shorter", tailElapsed < wholeElapsed * 0.6,
       String(format: "%.2fs for the %.1fs tail vs %.2fs decoding all %.0fs at once",
              tailElapsed, tailSeconds, wholeElapsed, longSeconds))
+
+section("Who goes first")
+
+// A meeting piece is being decoded, two more are waiting, and someone dictates.
+let meetingClip = Array(longClip.prefix(24 * 16000))
+var finishOrder: [String] = []
+var meetingTexts: [String] = []
+var dictated: String?
+func note(_ name: String, _ result: Result<Transcription, MurmurError>) -> String {
+    finishOrder.append(name)
+    if case .success(let transcription) = result { return transcription.text }
+    return "failed"
+}
+func spin(_ seconds: Double = 60, until done: () -> Bool) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+}
+let undisturbed: String = {
+    if case .success(let transcription) = decode(meetingClip) { return transcription.text }
+    return ""
+}()
+for _ in 0..<3 {
+    engine.transcribe(samples: meetingClip, lane: .meeting) { meetingTexts.append(note("meeting", $0)) }
+}
+RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+engine.transcribe(samples: speech) { dictated = note("dictation", $0) }
+spin { finishOrder.count == 4 }
+check("a dictation goes ahead of a meeting", finishOrder.first == "dictation",
+      finishOrder.joined(separator: ", "))
+check("the meeting loses nothing by it", meetingTexts == [undisturbed, undisturbed, undisturbed])
+
+// Escape.
+finishOrder = []
+meetingTexts = []
+var cancelledDictation = false
+engine.transcribe(samples: meetingClip, lane: .meeting) { meetingTexts.append(note("meeting", $0)) }
+engine.transcribe(samples: speech) { result in
+    if case .failure(.cancelled) = result { cancelledDictation = true }
+}
+RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+engine.cancelDictation()
+spin { cancelledDictation && !meetingTexts.isEmpty }
+check("Escape cancels the dictation and leaves the meeting alone",
+      cancelledDictation && meetingTexts == [undisturbed])
+
+section("A head start")
+
+// The recorder's side of it: the pause is noticed, and the rest of the audio
+// up to the key coming up is seen to hold nothing more.
+let spokenPart = shortClip
+let released = spokenPart + roomTone(seconds: 0.5)
+let direct: String = {
+    if case .success(let transcription) = decode(released) { return transcription.text }
+    return ""
+}()
+let early = HeadStart(pause: 1, samples: spokenPart, continuing: nil, engine: engine)
+RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+let keyUp = Date()
+var fromHeadStart: String?
+early.claim { result in
+    if case .success(let transcription) = result { fromHeadStart = transcription.text }
+}
+spin { fromHeadStart != nil }
+let headStartWait = Date().timeIntervalSince(keyUp)
+// Words only. The clip stops mid-speech, and whisper itself closes the same clip
+// with a different mark about one time in sixteen.
+check("a decode begun at the pause says what a decode at key-up would",
+      normalized(fromHeadStart ?? "") == normalized(direct) && !direct.isEmpty,
+      String(format: "%.2fs left to wait", headStartWait))
+let thrownAway = HeadStart(pause: 2, samples: speech, continuing: nil, engine: engine)
+RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+thrownAway.abandon()
+if case .success(let transcription) = decode(released) {
+    check("one thrown away does not disturb the next decode",
+          normalized(transcription.text) == normalized(direct))
+}
 
 section("Prompt echo")
 

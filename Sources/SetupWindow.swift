@@ -5,7 +5,7 @@ import AppKit
 ///
 /// It exists because the alternative is two system permission dialogs landing
 /// on top of each other at launch and a menu-bar icon that does nothing until
-/// a 1.6 GB file the user was never told about has arrived.
+/// a large file the user was never told about has arrived.
 final class SetupWindowController: NSObject, NSWindowDelegate {
     enum ModelState: Equatable {
         case ready

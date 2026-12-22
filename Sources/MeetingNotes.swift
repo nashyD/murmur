@@ -15,6 +15,9 @@ struct NoteEntry: Equatable {
     var end: TimeInterval
     var speaker: Speaker
     var text: String
+    /// Carries straight on from the same speaker's previous entry, which was
+    /// only ended because it had grown too long to transcribe in one go.
+    var continues = false
 }
 
 /// A meeting as it will be saved: the transcript, and a summary if there is one.
@@ -32,6 +35,11 @@ struct MeetingNotes {
     /// was ever audible. Both feed the one line of advice the notes can carry.
     var capturedSystemAudio = false
     var heardSystemAudio = false
+    /// Capture was lost for part of the meeting, and speech that was recorded
+    /// but could not be transcribed. The notes say so when any of it happened.
+    var lostMicrophone = false
+    var lostSystemAudio = false
+    var lostSeconds: TimeInterval = 0
     /// Why there is no summary, in words for the reader. Nil when there is one
     /// or when none was asked for.
     var summaryNote: String?
@@ -50,56 +58,68 @@ struct MeetingNotes {
         var cleaned = entry
         cleaned.text = text
 
-        // With speakers and no headphones, the microphone hears the far end too
-        // and the same sentence shows up twice. The copy that came through the
-        // microphone is the one to drop, whichever of the two arrives first.
-        switch cleaned.speaker {
-        case .me:
-            if isEcho(cleaned) { return }
-        case .them:
-            entries.removeAll { existing in
-                existing.speaker == .me
-                    && Self.overlap(existing, cleaned)
-                    && Self.echoes(existing.text, of: cleaned.text)
-            }
-        }
-
         let index = entries.firstIndex { $0.start > cleaned.start } ?? entries.count
         entries.insert(cleaned, at: index)
+        dropEchoes(near: cleaned)
     }
 
-    private func isEcho(_ candidate: NoteEntry) -> Bool {
-        entries.contains { existing in
-            existing.speaker == .them
-                && Self.overlap(existing, candidate)
-                && Self.echoes(candidate.text, of: existing.text)
+    /// With speakers and no headphones, the microphone hears the far end too
+    /// and the same sentence shows up twice. The copy that came through the
+    /// microphone is the one to drop, whichever of the two arrives first.
+    private mutating func dropEchoes(near entry: NoteEntry) {
+        let all = entries
+        entries.removeAll { candidate in
+            guard candidate.speaker == .me,
+                  candidate == entry || Self.overlap(candidate, entry) else { return false }
+            // The two tracks are cut at different moments, so one echo can
+            // straddle several pieces of what the other side said.
+            let original = all
+                .filter { $0.speaker == .them && Self.overlap($0, candidate) }
+                .map(\.text).joined(separator: " ")
+            return Self.echoes(candidate.text, of: original)
         }
     }
 
     /// Two stretches that were happening at the same time, give or take the
-    /// delay of sound crossing a room and a chunk boundary landing differently.
+    /// delay of sound crossing a room and a cut landing differently.
     private static func overlap(_ a: NoteEntry, _ b: NoteEntry) -> Bool {
-        a.start < b.end + 4 && b.start < a.end + 4
+        a.start < b.end + 1.5 && b.start < a.end + 1.5
     }
 
     /// Whether `candidate` is the same words as `original`, heard a second time.
     ///
-    /// Judged on the share of the candidate's words found in the original, and
-    /// only for stretches long enough to judge: two people saying "yeah, okay"
-    /// at the same moment is a conversation, not an echo.
+    /// Most of the words have to be there, and enough of them side by side in
+    /// the same order. The first test alone is not evidence: "I think that
+    /// would work" can be assembled from any long enough answer, and a reply
+    /// like it used to vanish from the notes. Only stretches long enough to
+    /// judge are judged. Two people saying "yeah, okay" at the same moment is a
+    /// conversation.
     static func echoes(_ candidate: String, of original: String) -> Bool {
         let words = Self.words(candidate)
         guard words.count >= 5 else { return false }
+        let source = Self.words(original)
+        let pairsNeeded = words.count < 8 ? 0.6 : 0.4
+        return share(of: words, in: source) >= 0.6
+            && share(of: pairs(words), in: pairs(source)) >= pairsNeeded
+    }
+
+    private static func pairs(_ words: [String]) -> [String] {
+        zip(words, words.dropFirst()).map { "\($0) \($1)" }
+    }
+
+    /// How much of `items` can be found in `source`, each used once.
+    private static func share(of items: [String], in source: [String]) -> Double {
+        guard !items.isEmpty else { return 0 }
         var available = [String: Int]()
-        for word in Self.words(original) { available[word, default: 0] += 1 }
+        for item in source { available[item, default: 0] += 1 }
         var matched = 0
-        for word in words {
-            if let count = available[word], count > 0 {
-                available[word] = count - 1
+        for item in items {
+            if let count = available[item], count > 0 {
+                available[item] = count - 1
                 matched += 1
             }
         }
-        return Double(matched) / Double(words.count) >= 0.6
+        return Double(matched) / Double(items.count)
     }
 
     private static func words(_ text: String) -> [String] {
@@ -117,7 +137,9 @@ struct MeetingNotes {
         for entry in entries {
             if var last = result.last, last.speaker == entry.speaker,
                entry.start - last.end < 45 {
-                last.text += " " + entry.text
+                last.text = entry.continues
+                    ? Self.rejoin(last.text, entry.text)
+                    : last.text + " " + entry.text
                 last.end = max(last.end, entry.end)
                 result[result.count - 1] = last
             } else {
@@ -125,6 +147,20 @@ struct MeetingNotes {
             }
         }
         return result
+    }
+
+    /// Puts back together a turn that was cut because it had grown too long.
+    ///
+    /// The cut goes where the speaker was quietest, which can still be inside a
+    /// word. Whisper then completes that word on both sides: "we can finally
+    /// turn." and "Turn off the old script." One of the two goes, and so does
+    /// the full stop, since nobody ends a sentence halfway through a word.
+    private static func rejoin(_ first: String, _ second: String) -> String {
+        guard let end = words(first).last, end.count > 1, end == words(second).first,
+              let rest = second.firstIndex(of: " ")
+        else { return SentenceMender.mend(pieces: [first, second]) }
+        return first.trimmingCharacters(in: CharacterSet(charactersIn: ".?!,… "))
+            + second[rest...]
     }
 
     var isEmpty: Bool { entries.isEmpty }
@@ -170,6 +206,22 @@ struct MeetingNotes {
         return "\(formatter.string(from: date)) Meeting notes.md"
     }
 
+    /// What is missing from the transcript, in words for the reader, or nil.
+    var gapsNote: String? {
+        var gaps: [String] = []
+        if lostMicrophone { gaps.append("The microphone stopped working for part of this meeting.") }
+        if lostSystemAudio {
+            gaps.append(capturedSystemAudio
+                ? "This Mac's audio could not be recorded for part of this meeting."
+                : "This Mac's audio could not be recorded, so only the microphone is here.")
+        }
+        if lostSeconds >= 1 {
+            gaps.append("About \(Int(lostSeconds.rounded())) seconds of speech could not be "
+                + "transcribed.")
+        }
+        return gaps.isEmpty ? nil : gaps.joined(separator: " ")
+    }
+
     /// The whole document. `live` marks a meeting still in progress.
     func markdown(live: Bool = false, timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
@@ -203,6 +255,11 @@ struct MeetingNotes {
                     + "below. If the other side was talking, allow Murmur under System Settings, "
                     + "Privacy & Security, Screen & System Audio Recording, System Audio "
                     + "Recording Only._")
+            lines.append("")
+        }
+
+        if !live, let gaps = gapsNote {
+            lines.append("_\(gaps)_")
             lines.append("")
         }
 

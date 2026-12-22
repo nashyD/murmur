@@ -41,7 +41,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--render-setup"),
     typealias State = SetupWindowController.State
     let states: [(String, State)] = [
         ("setup-1-first-run", State(
-            model: .missing(megabytes: 1625), microphone: .undetermined,
+            model: .missing(megabytes: ModelStore.standard.megabytes), microphone: .undetermined,
             accessibility: false, hotkeyName: "Right Option", modelPath: path)),
         ("setup-2-downloading", State(
             model: .downloading(0.42), microphone: .granted,
@@ -66,6 +66,52 @@ if let flag = CommandLine.arguments.firstIndex(of: "--render-setup"),
         }
     }
     exit(failed ? 1 : 0)
+}
+
+// `Murmur --render-pill <folder>` does the same for the pill.
+if let flag = CommandLine.arguments.firstIndex(of: "--render-pill"),
+   flag + 1 < CommandLine.arguments.count {
+    let folder = URL(fileURLWithPath: CommandLine.arguments[flag + 1], isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    exit(Pill.renderPNGs(to: folder) ? 0 : 1)
+}
+
+// `Murmur --render-settings <folder>` draws the settings window: the way a new
+// user finds it, then with a key saved, and then the parts that come and go.
+if let flag = CommandLine.arguments.firstIndex(of: "--render-settings"),
+   flag + 1 < CommandLine.arguments.count {
+    _ = NSApplication.shared
+    let folder = URL(fileURLWithPath: CommandLine.arguments[flag + 1], isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let states: [(String, (SettingsModel) -> Void)] = [
+        ("settings-1-new", { _ in }),
+        ("settings-2-set-up", {
+            $0.keySource = "API key saved in your Keychain."
+            $0.hasSavedKey = true
+        }),
+        ("settings-3-asking", {
+            $0.isAskingForKey = true
+            $0.key = .newMouse
+        }),
+        ("settings-4-long-list", { model in
+            model.newWord = (1...60).map { "Project \($0 * 37)" }.joined(separator: ", ")
+            model.addNewWord()
+            model.config.hotkeyMode = .toggle
+            model.key = .keyboard(.fn)
+            model.globeKeyIsTaken = true
+        }),
+        ("settings-5-mistake", { $0.problem = "Line 12 is missing a comma." }),
+    ]
+    var ok = true
+    for (name, prepare) in states {
+        for dark in [false, true] {
+            let settings = SettingsWindowController(config: .default)
+            prepare(settings.model)
+            let file = name + (dark ? "-dark" : "") + ".png"
+            if !settings.renderPNG(to: folder.appendingPathComponent(file), dark: dark) { ok = false }
+        }
+    }
+    exit(ok ? 0 : 1)
 }
 
 guard claimSingleInstanceLock() else {

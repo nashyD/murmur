@@ -28,11 +28,11 @@ enum ModelStore {
         KnownModel(
             fileName: "ggml-large-v3-turbo.bin", megabytes: 1625,
             sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
-            note: "Full precision. The default."),
+            note: "Full precision."),
         KnownModel(
             fileName: "ggml-large-v3-turbo-q8_0.bin", megabytes: 874,
             sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
-            note: "8-bit. About half the memory."),
+            note: "8-bit. About half the memory, and as accurate. The default."),
         KnownModel(
             fileName: "ggml-large-v3-turbo-q5_0.bin", megabytes: 574,
             sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
@@ -46,8 +46,14 @@ enum ModelStore {
         return base.appendingPathComponent("Murmur/models", isDirectory: true)
     }
 
+    /// The one a new install downloads.
+    static let standard = known[1]
+
+    /// A full-precision copy from an earlier version is used where it is, so
+    /// nobody has to download the model a second time.
     static var defaultModelPath: String {
-        directory.appendingPathComponent(known[0].fileName).path
+        let paths = [standard, known[0]].map { directory.appendingPathComponent($0.fileName).path }
+        return paths.first { FileManager.default.fileExists(atPath: $0) } ?? paths[0]
     }
 
     /// The model a path refers to, judged by file name, if it is one that can
